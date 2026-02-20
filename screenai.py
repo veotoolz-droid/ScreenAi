@@ -1,6 +1,6 @@
 # ScreenAI - Desktop Vision Agent
-# Phase 6: Planning Engine + Enhanced PowerShell + Goal Achievement Tracking
-# Added: Step-by-step planning, visual progress tracking, service/task/window management, free tool prioritization
+# Phase 7: Local LLM Support + Multi-Provider AI Backend
+# Added: LM Studio, Ollama, OpenAI-compatible local servers, provider switching
 
 import os
 import sys
@@ -12,15 +12,17 @@ import subprocess
 import re
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Union
 from dataclasses import dataclass, asdict, field
 from enum import Enum
+from abc import ABC, abstractmethod
 
 import mss
 from PIL import Image, ImageDraw, ImageFont
 import pyautogui
 from openai import OpenAI
 from dotenv import load_dotenv
+import requests
 
 # Tray dependencies - Windows
 import tkinter as tk
@@ -41,11 +43,30 @@ load_dotenv()
 @dataclass
 class Config:
     """ScreenAI configuration with defaults"""
-    # API
+    # API - Moonshot
     api_key: str = os.getenv("MOONSHOT_API_KEY", "")
     base_url: str = "https://api.moonshot.cn/v1"
     model: str = "kimi-k2-5"
-    planner_model: str = "kimi-k2-5"  # Can use cheaper model for planning
+    planner_model: str = "kimi-k2-5"
+    
+    # API - LM Studio (Local)
+    lmstudio_enabled: bool = False
+    lmstudio_url: str = "http://localhost:1234/v1"
+    lmstudio_model: str = "local"
+    
+    # API - Ollama (Local)
+    ollama_enabled: bool = True  # Enabled by default for Qwen 2.5
+    ollama_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5:14b"
+    
+    # API - Custom OpenAI-compatible
+    custom_openai_enabled: bool = False
+    custom_openai_url: str = ""
+    custom_openai_key: str = ""
+    custom_openai_model: str = "local"
+    
+    # Provider priority (order of fallback)
+    provider_priority: List[str] = field(default_factory=lambda: ["ollama", "lmstudio", "moonshot"])
     
     # Behavior
     max_cycles: int = 30
@@ -104,8 +125,10 @@ class Config:
     def save(self, path: str = None):
         if path is None:
             path = self.config_file
+        # Convert dataclass to dict, handling nested types
+        data = asdict(self)
         with open(path, 'w') as f:
-            json.dump(asdict(self), f, indent=2)
+            json.dump(data, f, indent=2)
     
     def ensure_dirs(self):
         for d in [self.temp_dir, self.logs_dir, self.skills_dir, self.plans_dir]:
@@ -113,6 +136,9 @@ class Config:
 
 CONFIG = Config.load()
 CONFIG.ensure_dirs()
+
+# Initialize AI Manager after config is loaded
+AI_MANAGER = AIProviderManager()
 
 pyautogui.FAILSAFE = CONFIG.failsafe
 pyautogui.PAUSE = CONFIG.pause
@@ -125,15 +151,272 @@ SCREENSHOT_PATH = TEMP_DIR / "current.png"
 APPS_CACHE_PATH = Path(CONFIG.apps_cache_file)
 
 # ───────────────────────────────────────────────────────────────────────────────
-# GLOBAL STATE
+# AI PROVIDER ABSTRACTION
 # ───────────────────────────────────────────────────────────────────────────────
 
-AGENT_RUNNING = False
-AGENT_THREAD = None
-CURRENT_GOAL = ""
-CURRENT_PLAN = None
-STEP_CONFIRMED = threading.Event()
-STATUS_CALLBACK = None
+class AIProvider(ABC):
+    """Abstract base class for AI providers"""
+    
+    @abstractmethod
+    def chat_completion(self, messages: List[Dict], temperature: float = 0.1, 
+                       max_tokens: int = 800, response_format: Optional[Dict] = None) -> str:
+        pass
+    
+    @abstractmethod
+    def is_available(self) -> bool:
+        pass
+    
+    @abstractmethod
+    def get_name(self) -> str:
+        pass
+
+class MoonshotProvider(AIProvider):
+    """Moonshot AI (Kimi) provider"""
+    
+    def __init__(self, api_key: str, base_url: str = "https://api.moonshot.cn/v1", model: str = "kimi-k2-5"):
+        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.model = model
+        self.name = "Moonshot (Kimi)"
+    
+    def is_available(self) -> bool:
+        try:
+            # Quick test call
+            self.client.models.list()
+            return True
+        except:
+            return False
+    
+    def chat_completion(self, messages: List[Dict], temperature: float = 0.1,
+                       max_tokens: int = 800, response_format: Optional[Dict] = None) -> str:
+        kwargs = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens
+        }
+        if response_format:
+            kwargs["response_format"] = response_format
+        
+        response = self.client.chat.completions.create(**kwargs)
+        return response.choices[0].message.content
+    
+    def get_name(self) -> str:
+        return f"{self.name} - {self.model}"
+
+class LMStudioProvider(AIProvider):
+    """LM Studio local server provider"""
+    
+    def __init__(self, base_url: str = "http://localhost:1234/v1", model: str = "local"):
+        self.client = OpenAI(base_url=base_url, api_key="lm-studio")
+        self.base_url = base_url
+        self.model = model
+        self.name = "LM Studio"
+    
+    def is_available(self) -> bool:
+        try:
+            response = requests.get(self.base_url.replace("/v1", "/v1/models"), timeout=2)
+            return response.status_code == 200
+        except:
+            return False
+    
+    def chat_completion(self, messages: List[Dict], temperature: float = 0.1,
+                       max_tokens: int = 800, response_format: Optional[Dict] = None) -> str:
+        # LM Studio uses OpenAI-compatible API
+        kwargs = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens
+        }
+        
+        response = self.client.chat.completions.create(**kwargs)
+        return response.choices[0].message.content
+    
+    def get_name(self) -> str:
+        return f"{self.name} @ {self.base_url}"
+
+class OllamaProvider(AIProvider):
+    """Ollama local provider"""
+    
+    def __init__(self, base_url: str = "http://localhost:11434", model: str = "qwen2.5:14b"):
+        self.base_url = base_url
+        self.model = model
+        self.name = "Ollama"
+    
+    def is_available(self) -> bool:
+        try:
+            response = requests.get(f"{self.base_url}/api/tags", timeout=2)
+            return response.status_code == 200
+        except:
+            return False
+    
+    def chat_completion(self, messages: List[Dict], temperature: float = 0.1,
+                       max_tokens: int = 800, response_format: Optional[Dict] = None) -> str:
+        # Ollama has its own API format
+        ollama_messages = []
+        for msg in messages:
+            ollama_msg = {
+                "role": msg["role"],
+                "content": msg["content"]
+            }
+            if isinstance(msg.get("content"), list):
+                # Handle vision content
+                text_parts = []
+                image_parts = []
+                for part in msg["content"]:
+                    if part.get("type") == "text":
+                        text_parts.append(part["text"])
+                    elif part.get("type") == "image_url":
+                        # Extract base64 image
+                        image_url = part["image_url"]["url"]
+                        if "," in image_url:
+                            image_parts.append(image_url.split(",")[1])
+                
+                ollama_msg["content"] = " ".join(text_parts)
+                if image_parts:
+                    ollama_msg["images"] = image_parts
+            
+            ollama_messages.append(ollama_msg)
+        
+        payload = {
+            "model": self.model,
+            "messages": ollama_messages,
+            "stream": False,
+            "options": {
+                "temperature": temperature,
+                "num_predict": max_tokens
+            }
+        }
+        
+        response = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=120)
+        response.raise_for_status()
+        return response.json()["message"]["content"]
+    
+    def get_name(self) -> str:
+        return f"{self.name} - {self.model}"
+
+class OpenAICompatibleProvider(AIProvider):
+    """Generic OpenAI-compatible provider (for other local servers)"""
+    
+    def __init__(self, base_url: str, api_key: str = "dummy", model: str = "local"):
+        self.client = OpenAI(base_url=base_url, api_key=api_key)
+        self.base_url = base_url
+        self.model = model
+        self.name = "OpenAI-Compatible"
+    
+    def is_available(self) -> bool:
+        try:
+            response = requests.get(self.base_url.replace("/v1", "/v1/models"), timeout=2)
+            return response.status_code == 200
+        except:
+            return False
+    
+    def chat_completion(self, messages: List[Dict], temperature: float = 0.1,
+                       max_tokens: int = 800, response_format: Optional[Dict] = None) -> str:
+        kwargs = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens
+        }
+        if response_format:
+            kwargs["response_format"] = response_format
+        
+        response = self.client.chat.completions.create(**kwargs)
+        return response.choices[0].message.content
+    
+    def get_name(self) -> str:
+        return f"{self.name} @ {self.base_url}"
+
+class AIProviderManager:
+    """Manages multiple AI providers with fallback"""
+    
+    def __init__(self):
+        self.providers: Dict[str, AIProvider] = {}
+        self.current_provider: Optional[str] = None
+        self._init_providers()
+    
+    def _init_providers(self):
+        """Initialize all configured providers"""
+        # Moonshot
+        if CONFIG.api_key:
+            self.providers["moonshot"] = MoonshotProvider(
+                api_key=CONFIG.api_key,
+                base_url=CONFIG.base_url,
+                model=CONFIG.model
+            )
+        
+        # LM Studio
+        if CONFIG.lmstudio_enabled:
+            self.providers["lmstudio"] = LMStudioProvider(
+                base_url=CONFIG.lmstudio_url,
+                model=CONFIG.lmstudio_model
+            )
+        
+        # Ollama
+        if CONFIG.ollama_enabled:
+            self.providers["ollama"] = OllamaProvider(
+                base_url=CONFIG.ollama_url,
+                model=CONFIG.ollama_model
+            )
+        
+        # Custom OpenAI-compatible
+        if CONFIG.custom_openai_enabled:
+            self.providers["custom"] = OpenAICompatibleProvider(
+                base_url=CONFIG.custom_openai_url,
+                api_key=CONFIG.custom_openai_key,
+                model=CONFIG.custom_openai_model
+            )
+        
+        # Auto-select first available
+        self.auto_select()
+    
+    def auto_select(self) -> Optional[str]:
+        """Automatically select first available provider"""
+        for name, provider in self.providers.items():
+            if provider.is_available():
+                self.current_provider = name
+                return name
+        return None
+    
+    def set_provider(self, name: str) -> bool:
+        """Manually set provider"""
+        if name in self.providers:
+            if self.providers[name].is_available():
+                self.current_provider = name
+                return True
+        return False
+    
+    def get_current(self) -> Optional[AIProvider]:
+        """Get current provider"""
+        if self.current_provider and self.current_provider in self.providers:
+            return self.providers[self.current_provider]
+        return None
+    
+    def chat_completion(self, messages: List[Dict], temperature: float = 0.1,
+                       max_tokens: int = 800, response_format: Optional[Dict] = None) -> Tuple[bool, str]:
+        """Send chat completion request to current provider"""
+        provider = self.get_current()
+        if not provider:
+            return False, "No AI provider available"
+        
+        try:
+            content = provider.chat_completion(messages, temperature, max_tokens, response_format)
+            return True, content
+        except Exception as e:
+            return False, f"AI Error: {str(e)}"
+    
+    def list_providers(self) -> List[Tuple[str, str, bool]]:
+        """List all providers with availability status"""
+        result = []
+        for name, provider in self.providers.items():
+            available = provider.is_available()
+            selected = (name == self.current_provider)
+            result.append((name, provider.get_name(), available, selected))
+        return result
+
+# Global provider manager (initialized after config)
+AI_MANAGER: Optional[AIProviderManager] = None
 
 # ───────────────────────────────────────────────────────────────────────────────
 # PLANNING ENGINE
@@ -237,8 +520,7 @@ GUIDELINES:
         user_prompt = f'Goal: {goal}\n\nCreate a detailed execution plan.'
         
         try:
-            response = self.client.chat.completions.create(
-                model=CONFIG.planner_model,
+            success, content = AI_MANAGER.chat_completion(
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
@@ -248,7 +530,10 @@ GUIDELINES:
                 response_format={"type": "json_object"}
             )
             
-            plan_data = json.loads(response.choices[0].message.content)
+            if not success:
+                raise Exception(content)
+            
+            plan_data = json.loads(content)
             
             steps = []
             for step_data in plan_data.get("steps", []):
