@@ -1,6 +1,6 @@
 # ScreenAI - Desktop Vision Agent
-# Phase 5: PowerShell Integration + App Discovery + Cloud Sync
-# Added: PowerShell command execution, installed app scanning, fast app launching, cloud backup
+# Phase 6: Planning Engine + Enhanced PowerShell + Goal Achievement Tracking
+# Added: Step-by-step planning, visual progress tracking, service/task/window management, free tool prioritization
 
 import os
 import sys
@@ -9,20 +9,22 @@ import base64
 import time
 import threading
 import subprocess
+import re
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
+from enum import Enum
 
 import mss
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import pyautogui
 from openai import OpenAI
 from dotenv import load_dotenv
 
 # Tray dependencies - Windows
 import tkinter as tk
-from tkinter import ttk, scrolledtext
+from tkinter import ttk, scrolledtext, messagebox
 import keyboard as hotkey_keyboard
 
 # Hide console window on Windows
@@ -43,12 +45,18 @@ class Config:
     api_key: str = os.getenv("MOONSHOT_API_KEY", "")
     base_url: str = "https://api.moonshot.cn/v1"
     model: str = "kimi-k2-5"
+    planner_model: str = "kimi-k2-5"  # Can use cheaper model for planning
     
     # Behavior
     max_cycles: int = 30
     delay: float = 1.5
     temperature: float = 0.1
     max_tokens: int = 800
+    
+    # Planning
+    planning_enabled: bool = True
+    visual_confirmation: bool = True  # Overlay progress on screen
+    confirm_each_step: bool = False   # Pause for user confirmation
     
     # Safety
     failsafe: bool = True
@@ -62,16 +70,23 @@ class Config:
     hotkey_trigger: str = "ctrl+shift+a"
     hotkey_stop: str = "ctrl+shift+s"
     hotkey_skill: str = "ctrl+shift+d"
+    hotkey_confirm: str = "ctrl+shift+c"  # Confirm step
+    
+    # User Preferences
+    default_browser: str = "chrome"  # chrome, firefox, edge
+    default_email: str = ""  # For sending reports
+    prefer_free_tools: bool = True
     
     # Cloud Sync
     cloud_sync_enabled: bool = False
-    cloud_provider: str = ""  # "dropbox", "gdrive", "onedrive"
+    cloud_provider: str = ""
     cloud_api_key: str = ""
     
     # Paths
     temp_dir: str = "temp"
     logs_dir: str = "logs"
     skills_dir: str = "skills"
+    plans_dir: str = "plans"
     config_file: str = "config.json"
     apps_cache_file: str = "apps_cache.json"
     
@@ -93,7 +108,7 @@ class Config:
             json.dump(asdict(self), f, indent=2)
     
     def ensure_dirs(self):
-        for d in [self.temp_dir, self.logs_dir, self.skills_dir]:
+        for d in [self.temp_dir, self.logs_dir, self.skills_dir, self.plans_dir]:
             Path(d).mkdir(exist_ok=True)
 
 CONFIG = Config.load()
@@ -105,6 +120,7 @@ pyautogui.PAUSE = CONFIG.pause
 TEMP_DIR = Path(CONFIG.temp_dir)
 LOGS_DIR = Path(CONFIG.logs_dir)
 SKILLS_DIR = Path(CONFIG.skills_dir)
+PLANS_DIR = Path(CONFIG.plans_dir)
 SCREENSHOT_PATH = TEMP_DIR / "current.png"
 APPS_CACHE_PATH = Path(CONFIG.apps_cache_file)
 
@@ -115,34 +131,295 @@ APPS_CACHE_PATH = Path(CONFIG.apps_cache_file)
 AGENT_RUNNING = False
 AGENT_THREAD = None
 CURRENT_GOAL = ""
+CURRENT_PLAN = None
+STEP_CONFIRMED = threading.Event()
 STATUS_CALLBACK = None
 
 # ───────────────────────────────────────────────────────────────────────────────
-# POWERSHELL INTEGRATION
+# PLANNING ENGINE
+# ───────────────────────────────────────────────────────────────────────────────
+
+class StepStatus(Enum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+@dataclass
+class PlanStep:
+    number: int
+    description: str
+    action_type: str  # "vision", "powershell", "launch_app", "install", "manual"
+    details: Dict[str, Any] = field(default_factory=dict)
+    status: StepStatus = StepStatus.PENDING
+    result: str = ""
+    screenshot_path: Optional[str] = None
+
+@dataclass
+class Plan:
+    goal: str
+    steps: List[PlanStep]
+    tools_needed: List[str] = field(default_factory=list)
+    estimated_time: str = ""
+    can_use_free_tools: bool = True
+    created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+
+class PlanningEngine:
+    """Break down complex goals into executable steps"""
+    
+    def __init__(self):
+        self.client = OpenAI(api_key=CONFIG.api_key, base_url=CONFIG.base_url)
+        self.current_plan: Optional[Plan] = None
+    
+    def create_plan(self, goal: str, available_apps: Dict[str, Any]) -> Plan:
+        """
+        Create a step-by-step plan to achieve the goal
+        """
+        # Build context about available tools
+        apps_list = list(available_apps.keys())[:20]  # Top 20 apps
+        
+        system_prompt = f'''You are ScreenAI's Planning Engine.
+
+Your job: Break down complex goals into executable steps.
+
+AVAILABLE TOOLS:
+- Vision control: Click, type, scroll, navigate UI
+- PowerShell: System commands, file operations, services
+- App launcher: Fast launch of installed apps
+- Winget: Install new apps (free tools preferred)
+- Browser: {CONFIG.default_browser} (default)
+
+INSTALLED APPS (sample):
+{json.dumps(apps_list, indent=2)}
+
+USER PREFERENCES:
+- Prefer free tools: {CONFIG.prefer_free_tools}
+- Default browser: {CONFIG.default_browser}
+
+RESPONSE FORMAT (JSON):
+{{
+    "analysis": "What needs to be done",
+    "tools_needed": ["list", "of", "tools"],
+    "can_use_free_tools": true/false,
+    "estimated_time": "e.g., 10 minutes",
+    "steps": [
+        {{
+            "number": 1,
+            "description": "What to do",
+            "action_type": "vision|powershell|launch_app|install|manual",
+            "details": {{
+                "app_name": "if launching app",
+                "ps_command": "if using powershell",
+                "search_query": "if installing",
+                "confirmation_needed": false
+            }}
+        }}
+    ]
+}}
+
+STEP TYPES:
+- "vision": Use AI vision to navigate (slow, expensive)
+- "powershell": Execute PS command (fast, precise)
+- "launch_app": Open known application (fast)
+- "install": Install new tool via winget/browser
+- "manual": Requires user intervention
+
+GUIDELINES:
+- Minimize vision steps (they cost API calls)
+- Use PowerShell for file/system operations
+- Use launch_app for opening known apps
+- Prefer free/open-source tools
+- Break complex tasks into 5-15 steps
+- Mark steps requiring confirmation
+'''
+
+        user_prompt = f'Goal: {goal}\n\nCreate a detailed execution plan.'
+        
+        try:
+            response = self.client.chat.completions.create(
+                model=CONFIG.planner_model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.2,
+                max_tokens=2000,
+                response_format={"type": "json_object"}
+            )
+            
+            plan_data = json.loads(response.choices[0].message.content)
+            
+            steps = []
+            for step_data in plan_data.get("steps", []):
+                steps.append(PlanStep(
+                    number=step_data["number"],
+                    description=step_data["description"],
+                    action_type=step_data["action_type"],
+                    details=step_data.get("details", {}),
+                    status=StepStatus.PENDING
+                ))
+            
+            plan = Plan(
+                goal=goal,
+                steps=steps,
+                tools_needed=plan_data.get("tools_needed", []),
+                estimated_time=plan_data.get("estimated_time", "unknown"),
+                can_use_free_tools=plan_data.get("can_use_free_tools", True)
+            )
+            
+            self.current_plan = plan
+            self.save_plan(plan)
+            return plan
+            
+        except Exception as e:
+            print(f"Planning error: {e}")
+            # Fallback: single-step plan using vision
+            return Plan(
+                goal=goal,
+                steps=[PlanStep(1, f"Achieve goal: {goal}", "vision")],
+                estimated_time="unknown"
+            )
+    
+    def save_plan(self, plan: Plan):
+        """Save plan to file"""
+        plan_file = PLANS_DIR / f"plan_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        with open(plan_file, 'w') as f:
+            json.dump({
+                "goal": plan.goal,
+                "created_at": plan.created_at,
+                "estimated_time": plan.estimated_time,
+                "tools_needed": plan.tools_needed,
+                "can_use_free_tools": plan.can_use_free_tools,
+                "steps": [
+                    {
+                        "number": s.number,
+                        "description": s.description,
+                        "action_type": s.action_type,
+                        "details": s.details,
+                        "status": s.status.value,
+                        "result": s.result
+                    }
+                    for s in plan.steps
+                ]
+            }, f, indent=2)
+    
+    def update_step_status(self, step_number: int, status: StepStatus, result: str = ""):
+        """Update step status"""
+        if self.current_plan:
+            for step in self.current_plan.steps:
+                if step.number == step_number:
+                    step.status = status
+                    step.result = result
+                    break
+    
+    def get_progress(self) -> Tuple[int, int]:
+        """Get (completed, total) steps"""
+        if not self.current_plan:
+            return 0, 0
+        completed = sum(1 for s in self.current_plan.steps if s.status == StepStatus.COMPLETED)
+        return completed, len(self.current_plan.steps)
+
+# Global planning engine
+PLANNER = PlanningEngine()
+
+# ───────────────────────────────────────────────────────────────────────────────
+# VISUAL PROGRESS OVERLAY
+# ───────────────────────────────────────────────────────────────────────────────
+
+class ProgressOverlay:
+    """Draw progress overlay on screenshots"""
+    
+    @staticmethod
+    def create_overlay_screenshot(plan: Plan, current_step: int) -> str:
+        """
+        Create a screenshot with progress overlay
+        Returns path to overlay image
+        """
+        # Capture current screen
+        with mss.mss() as sct:
+            monitor = sct.monitors[CONFIG.monitor_index]
+            sct_img = sct.grab(monitor)
+            img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
+        
+        draw = ImageDraw.Draw(img)
+        width, height = img.size
+        
+        # Draw progress bar at top
+        bar_height = 60
+        draw.rectangle([0, 0, width, bar_height], fill=(30, 30, 30, 200))
+        
+        # Progress text
+        completed, total = sum(1 for s in plan.steps if s.status == StepStatus.COMPLETED), len(plan.steps)
+        progress_pct = (completed / total * 100) if total > 0 else 0
+        
+        try:
+            font = ImageFont.truetype("segoeui.ttf", 20)
+            font_small = ImageFont.truetype("segoeui.ttf", 14)
+        except:
+            font = ImageFont.load_default()
+            font_small = font
+        
+        # Title
+        draw.text((10, 5), f"🤖 ScreenAI: {plan.goal[:50]}...", fill=(255, 255, 255), font=font)
+        draw.text((10, 30), f"Step {current_step}/{total} • {progress_pct:.0f}% Complete", fill=(0, 255, 0), font=font_small)
+        
+        # Progress bar
+        bar_width = width - 20
+        filled_width = int(bar_width * (progress_pct / 100))
+        draw.rectangle([10, 50, 10 + bar_width, 55], outline=(100, 100, 100))
+        draw.rectangle([10, 50, 10 + filled_width, 55], fill=(0, 200, 0))
+        
+        # Step list on right side (last 3 steps)
+        sidebar_width = 300
+        sidebar_x = width - sidebar_width
+        draw.rectangle([sidebar_x, bar_height, width, height], fill=(20, 20, 20, 220))
+        
+        y_offset = bar_height + 10
+        draw.text((sidebar_x + 10, y_offset), "PLAN STEPS:", fill=(255, 255, 255), font=font)
+        y_offset += 25
+        
+        for step in plan.steps:
+            if y_offset > height - 30:
+                break
+            
+            # Status indicator
+            if step.status == StepStatus.COMPLETED:
+                indicator = "✅"
+                color = (0, 255, 0)
+            elif step.status == StepStatus.IN_PROGRESS:
+                indicator = "▶️"
+                color = (255, 255, 0)
+            elif step.status == StepStatus.FAILED:
+                indicator = "❌"
+                color = (255, 0, 0)
+            else:
+                indicator = "⬜"
+                color = (150, 150, 150)
+            
+            step_text = f"{indicator} {step.number}. {step.description[:35]}"
+            draw.text((sidebar_x + 10, y_offset), step_text, fill=color, font=font_small)
+            y_offset += 20
+        
+        # Save overlay
+        overlay_path = TEMP_DIR / "overlay.png"
+        img.save(overlay_path)
+        return str(overlay_path)
+
+# ───────────────────────────────────────────────────────────────────────────────
+# ENHANCED POWERSHELL MANAGER
 # ───────────────────────────────────────────────────────────────────────────────
 
 class PowerShellManager:
-    """PowerShell command execution and system integration"""
+    """Enhanced PowerShell with service, task, and window management"""
     
     def __init__(self):
         self.apps_cache = {}
         self.load_apps_cache()
     
     def run(self, command: str, timeout: int = 30) -> Tuple[bool, str]:
-        """
-        Execute PowerShell command and return result
-        
-        Args:
-            command: PowerShell command to execute
-            timeout: Maximum execution time in seconds
-        
-        Returns:
-            (success, output)
-        """
         try:
-            # Use PowerShell with -Command for direct execution
             ps_command = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "{command}"'
-            
             result = subprocess.run(
                 ps_command,
                 capture_output=True,
@@ -150,49 +427,23 @@ class PowerShellManager:
                 timeout=timeout,
                 shell=True
             )
-            
             output = result.stdout.strip()
             if result.stderr:
                 output += f"\n[ERROR] {result.stderr.strip()}"
-            
             return result.returncode == 0, output
-            
         except subprocess.TimeoutExpired:
             return False, "Command timed out"
         except Exception as e:
             return False, f"PowerShell error: {str(e)}"
     
-    def run_script(self, script_path: str, timeout: int = 60) -> Tuple[bool, str]:
-        """Execute a PowerShell script file"""
-        try:
-            result = subprocess.run(
-                ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script_path],
-                capture_output=True,
-                text=True,
-                timeout=timeout
-            )
-            
-            output = result.stdout.strip()
-            if result.stderr:
-                output += f"\n[ERROR] {result.stderr.strip()}"
-            
-            return result.returncode == 0, output
-            
-        except Exception as e:
-            return False, f"Script error: {str(e)}"
-    
     # ───────────────────────────────────────────────────────────────────────────
-    # APP DISCOVERY
+    # APP DISCOVERY (from Phase 5)
     # ───────────────────────────────────────────────────────────────────────────
     
     def scan_installed_apps(self) -> Dict[str, str]:
-        """
-        Scan system for installed applications and their EXE paths
-        Returns dict: {app_name: exe_path}
-        """
         apps = {}
         
-        # Method 1: Get-StartApps (Start Menu apps)
+        # Method 1: Get-StartApps
         success, output = self.run(
             'Get-StartApps | Where-Object { $_.Name -notmatch "^ms-" } | Select-Object Name, AppID | ConvertTo-Json -Compress'
         )
@@ -207,7 +458,7 @@ class PowerShellManager:
             except:
                 pass
         
-        # Method 2: Registry - Installed programs
+        # Method 2: Registry
         success, output = self.run(
             'Get-ItemProperty "HKLM:\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*" | '
             'Where-Object { $_.DisplayName -and $_.InstallLocation } | '
@@ -221,7 +472,6 @@ class PowerShellManager:
                     location = prog.get('InstallLocation', '')
                     icon = prog.get('DisplayIcon', '')
                     if name and location:
-                        # Try to find main EXE
                         exe_path = self._find_main_exe(location, name)
                         apps[name.lower()] = {
                             'type': 'exe',
@@ -232,7 +482,7 @@ class PowerShellManager:
             except:
                 pass
         
-        # Method 3: Common app paths
+        # Method 3: Common paths
         common_paths = [
             ("Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
             ("Chrome", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
@@ -240,37 +490,25 @@ class PowerShellManager:
             ("Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
             ("VS Code", os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe")),
             ("Notepad++", r"C:\Program Files\Notepad++\notepad++.exe"),
-            ("Spotify", os.path.expandvars(r"%APPDATA%\Spotify\Spotify.exe")),
-            ("Discord", os.path.expandvars(r"%LOCALAPPDATA%\Discord\app-1.0.9015\Discord.exe")),
+            ("Android Studio", os.path.expandvars(r"%PROGRAMFILES%\Android\Android Studio\bin\studio64.exe")),
+            ("Git", os.path.expandvars(r"%PROGRAMFILES%\Git\bin\git.exe")),
+            ("Python", os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python311\python.exe")),
+            ("Node.js", os.path.expandvars(r"%PROGRAMFILES%\nodejs\node.exe")),
+            ("Docker Desktop", os.path.expandvars(r"%PROGRAMFILES%\Docker\Docker\Docker Desktop.exe")),
         ]
         
         for name, path in common_paths:
             if os.path.exists(path):
                 apps[name.lower()] = {'type': 'exe', 'path': path, 'name': name}
         
-        # Method 4: Winget packages
-        success, output = self.run('winget list --accept-source-agreements 2>$null | ConvertTo-Json -Compress')
-        if success and output:
-            try:
-                winget_apps = json.loads(output)
-                # Parse winget output (simplified)
-                for app in winget_apps if isinstance(winget_apps, list) else []:
-                    name = app.get('Name', '').strip()
-                    if name:
-                        apps[name.lower()] = {'type': 'winget', 'name': name, 'id': app.get('Id', '')}
-            except:
-                pass
-        
         self.apps_cache = apps
         self.save_apps_cache()
         return apps
     
     def _find_main_exe(self, directory: str, app_name: str) -> Optional[str]:
-        """Try to find the main executable in an install directory"""
         if not os.path.exists(directory):
             return None
         
-        # Common EXE names based on app name
         possible_names = [
             app_name.replace(' ', '') + '.exe',
             app_name.replace(' ', '-') + '.exe',
@@ -281,22 +519,18 @@ class PowerShellManager:
         for root, dirs, files in os.walk(directory):
             for file in files:
                 if file.lower().endswith('.exe'):
-                    # Check if matches possible names
                     if any(p.lower() == file.lower() for p in possible_names):
                         return os.path.join(root, file)
-                    # Or if it's the only/main exe
-                    if file.lower() == 'app.exe' or file.lower() == 'application.exe':
+                    if file.lower() in ['app.exe', 'application.exe', f"{app_name.lower()}.exe"]:
                         return os.path.join(root, file)
         
         return None
     
     def save_apps_cache(self):
-        """Save apps cache to file"""
         with open(APPS_CACHE_PATH, 'w') as f:
             json.dump(self.apps_cache, f, indent=2)
     
     def load_apps_cache(self):
-        """Load apps cache from file"""
         if APPS_CACHE_PATH.exists():
             try:
                 with open(APPS_CACHE_PATH, 'r') as f:
@@ -305,29 +539,17 @@ class PowerShellManager:
                 self.apps_cache = {}
     
     def find_app(self, query: str) -> Optional[Dict]:
-        """Find app by name (fuzzy match)"""
         query = query.lower().strip()
-        
-        # Exact match
         if query in self.apps_cache:
             return self.apps_cache[query]
-        
-        # Partial match
         for name, info in self.apps_cache.items():
             if query in name or name in query:
                 return info
-        
         return None
     
     def launch_app(self, app_name: str) -> Tuple[bool, str]:
-        """
-        Launch an application by name
-        Uses cached paths for fast launching
-        """
         app = self.find_app(app_name)
-        
         if not app:
-            # Try to rescan
             self.scan_installed_apps()
             app = self.find_app(app_name)
         
@@ -343,37 +565,226 @@ class PowerShellManager:
                     subprocess.Popen(f'"{exe_path}"', shell=True)
                     return True, f"Launched {app['name']}"
                 else:
-                    # Fallback to start command
                     subprocess.Popen(f'start "" "{app["name"]}"', shell=True)
                     return True, f"Launched {app['name']} (fallback)"
-            
             elif app_type == 'uwp':
                 app_id = app.get('id')
                 subprocess.Popen(f'start shell:AppsFolder\\{app_id}', shell=True)
                 return True, f"Launched {app['name']}"
-            
-            elif app_type == 'winget':
-                app_id = app.get('id')
-                subprocess.Popen(f'winget run "{app_id}"', shell=True)
-                return True, f"Launched {app['name']}"
-            
             else:
-                # Generic fallback
                 subprocess.Popen(f'start "" "{app["name"]}"', shell=True)
                 return True, f"Launched {app['name']}"
-                
         except Exception as e:
             return False, f"Launch error: {str(e)}"
     
     # ───────────────────────────────────────────────────────────────────────────
-    # POWER TRICKS
+    # SERVICE MANAGEMENT
+    # ───────────────────────────────────────────────────────────────────────────
+    
+    def list_services(self, status: str = None) -> List[Dict]:
+        """List Windows services"""
+        filter_cmd = f" | Where-Object {{ $_.Status -eq '{status}' }}" if status else ""
+        success, output = self.run(
+            f'Get-Service{filter_cmd} | Select-Object Name, DisplayName, Status | ConvertTo-Json'
+        )
+        if success:
+            try:
+                services = json.loads(output)
+                return services if isinstance(services, list) else [services]
+            except:
+                pass
+        return []
+    
+    def start_service(self, service_name: str) -> Tuple[bool, str]:
+        return self.run(f'Start-Service "{service_name}"')
+    
+    def stop_service(self, service_name: str) -> Tuple[bool, str]:
+        return self.run(f'Stop-Service "{service_name}"')
+    
+    def restart_service(self, service_name: str) -> Tuple[bool, str]:
+        return self.run(f'Restart-Service "{service_name}"')
+    
+    # ───────────────────────────────────────────────────────────────────────────
+    # SCHEDULED TASKS
+    # ───────────────────────────────────────────────────────────────────────────
+    
+    def create_scheduled_task(self, name: str, command: str, trigger: str = "daily", time: str = "09:00") -> Tuple[bool, str]:
+        """
+        Create a scheduled task
+        trigger: daily, hourly, weekly, atlogon
+        """
+        if trigger == "daily":
+            trigger_cmd = f"-Daily -At '{time}'"
+        elif trigger == "hourly":
+            trigger_cmd = "-Once -RepetitionInterval (New-TimeSpan -Hours 1)"
+        elif trigger == "weekly":
+            trigger_cmd = f"-Weekly -DaysOfWeek Monday -At '{time}'"
+        elif trigger == "atlogon":
+            trigger_cmd = "-AtLogOn"
+        else:
+            trigger_cmd = f"-Daily -At '{time}'"
+        
+        ps_script = f'''
+$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "{command}"
+$Trigger = New-ScheduledTaskTrigger {trigger_cmd}
+$Principal = New-ScheduledTaskPrincipal -UserId "$env:USERNAME" -RunLevel Highest
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName "{name}" -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force
+'''
+        return self.run(ps_script)
+    
+    def remove_scheduled_task(self, name: str) -> Tuple[bool, str]:
+        return self.run(f'Unregister-ScheduledTask -TaskName "{name}" -Confirm:$false')
+    
+    def list_scheduled_tasks(self) -> List[Dict]:
+        success, output = self.run(
+            'Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq "\\" }} | Select-Object TaskName, State | ConvertTo-Json'
+        )
+        if success:
+            try:
+                tasks = json.loads(output)
+                return tasks if isinstance(tasks, list) else [tasks]
+            except:
+                pass
+        return []
+    
+    # ───────────────────────────────────────────────────────────────────────────
+    # WINDOW MANAGEMENT
+    # ───────────────────────────────────────────────────────────────────────────
+    
+    def list_windows(self) -> List[Dict]:
+        """List all visible windows"""
+        success, output = self.run(
+            'Get-Process | Where-Object {{ $_.MainWindowTitle -ne "" }} | Select-Object ProcessName, MainWindowTitle, Id | ConvertTo-Json'
+        )
+        if success:
+            try:
+                windows = json.loads(output)
+                return windows if isinstance(windows, list) else [windows]
+            except:
+                pass
+        return []
+    
+    def find_window(self, title_pattern: str) -> Optional[Dict]:
+        """Find window by title pattern"""
+        windows = self.list_windows()
+        for window in windows:
+            title = window.get('MainWindowTitle', '')
+            if title_pattern.lower() in title.lower():
+                return window
+        return None
+    
+    def activate_window(self, process_name: str) -> Tuple[bool, str]:
+        """Bring window to front"""
+        ps_script = f'''
+$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" -and $_.MainWindowHandle -ne 0 }} | Select-Object -First 1
+if ($proc) {{
+    $hwnd = $proc.MainWindowHandle
+    [void] [System.Reflection.Assembly]::LoadWithPartialName("Microsoft.VisualBasic")
+    [Microsoft.VisualBasic.Interaction]::AppActivate($proc.Id)
+}}'''
+        return self.run(ps_script)
+    
+    def minimize_window(self, process_name: str) -> Tuple[bool, str]:
+        ps_script = f'''
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinAPI {{
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}}
+"@
+$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" }} | Select-Object -First 1
+if ($proc) {{ [WinAPI]::ShowWindow($proc.MainWindowHandle, 6) }}  # 6 = minimize
+'''
+        return self.run(ps_script)
+    
+    def maximize_window(self, process_name: str) -> Tuple[bool, str]:
+        ps_script = f'''
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinAPI {{
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}}
+"@
+$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" }} | Select-Object -First 1
+if ($proc) {{ [WinAPI]::ShowWindow($proc.MainWindowHandle, 3) }}  # 3 = maximize
+'''
+        return self.run(ps_script)
+    
+    def resize_window(self, process_name: str, width: int, height: int) -> Tuple[bool, str]:
+        ps_script = f'''
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinAPI {{
+    [DllImport("user32.dll")]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+}}
+"@
+$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" }} | Select-Object -First 1
+if ($proc) {{ 
+    [WinAPI]::SetWindowPos($proc.MainWindowHandle, [IntPtr]::Zero, 0, 0, {width}, {height}, 0x0040)
+}}
+'''
+        return self.run(ps_script)
+    
+    def set_always_on_top(self, process_name: str, on_top: bool = True) -> Tuple[bool, str]:
+        hwnd_insert_after = "-1" if on_top else "-2"  # -1 = HWND_TOPMOST, -2 = HWND_NOTOPMOST
+        ps_script = f'''
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinAPI {{
+    [DllImport("user32.dll")]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+}}
+"@
+$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" }} | Select-Object -First 1
+if ($proc) {{ 
+    [WinAPI]::SetWindowPos($proc.MainWindowHandle, [IntPtr]{hwnd_insert_after}, 0, 0, 0, 0, 0x0003)
+}}
+'''
+        return self.run(ps_script)
+    
+    # ───────────────────────────────────────────────────────────────────────────
+    # INSTALLATION (Free tools preferred)
+    # ───────────────────────────────────────────────────────────────────────────
+    
+    def install_via_winget(self, package_name: str) -> Tuple[bool, str]:
+        """Install package via winget (free)"""
+        return self.run(f'winget install "{package_name}" --accept-source-agreements --accept-package-agreements', timeout=300)
+    
+    def search_winget(self, query: str) -> List[Dict]:
+        """Search for packages on winget"""
+        success, output = self.run(f'winget search "{query}" | ConvertTo-Json')
+        if success:
+            try:
+                results = json.loads(output)
+                return results if isinstance(results, list) else []
+            except:
+                pass
+        return []
+    
+    def is_tool_installed(self, tool_name: str) -> bool:
+        """Check if a tool is already installed"""
+        # Check in app cache
+        if self.find_app(tool_name):
+            return True
+        # Check via winget
+        success, _ = self.run(f'winget list --id "{tool_name}"')
+        return success
+    
+    # ───────────────────────────────────────────────────────────────────────────
+    # SYSTEM INFO
     # ───────────────────────────────────────────────────────────────────────────
     
     def get_system_info(self) -> Dict:
-        """Get system information"""
         info = {}
         
-        # CPU and Memory
         success, output = self.run(
             'Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory, NumberOfProcessors | ConvertTo-Json'
         )
@@ -385,7 +796,6 @@ class PowerShellManager:
             except:
                 pass
         
-        # OS Info
         success, output = self.run(
             'Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture | ConvertTo-Json'
         )
@@ -398,204 +808,18 @@ class PowerShellManager:
             except:
                 pass
         
-        # GPU
-        success, output = self.run(
-            'Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM | ConvertTo-Json'
-        )
-        if success:
-            try:
-                data = json.loads(output)
-                if isinstance(data, list):
-                    info['gpus'] = [d.get('Name') for d in data]
-                else:
-                    info['gpus'] = [data.get('Name')]
-            except:
-                pass
-        
-        # Screen resolution
-        success, output = self.run(
-            'Get-CimInstance Win32_VideoController | Select-Object CurrentHorizontalResolution, CurrentVerticalResolution | ConvertTo-Json'
-        )
-        if success:
-            try:
-                data = json.loads(output)
-                if isinstance(data, list) and data:
-                    info['resolution'] = f"{data[0].get('CurrentHorizontalResolution')}x{data[0].get('CurrentVerticalResolution')}"
-                elif isinstance(data, dict):
-                    info['resolution'] = f"{data.get('CurrentHorizontalResolution')}x{data.get('CurrentVerticalResolution')}"
-            except:
-                pass
-        
         return info
     
     def kill_process(self, process_name: str) -> Tuple[bool, str]:
-        """Kill a process by name"""
         return self.run(f'Stop-Process -Name "{process_name}" -Force')
-    
-    def list_processes(self, top: int = 10) -> List[Dict]:
-        """List top processes by CPU usage"""
-        success, output = self.run(
-            f'Get-Process | Sort-Object CPU -Descending | Select-Object -First {top} Name, CPU, WorkingSet | ConvertTo-Json'
-        )
-        if success:
-            try:
-                return json.loads(output)
-            except:
-                pass
-        return []
-    
-    def set_volume(self, level: int) -> Tuple[bool, str]:
-        """Set system volume (0-100)"""
-        return self.run(f'$wsh = New-Object -ComObject WScript.Shell; $wsh.SendKeys([char]174)')
-    
-    def mute(self) -> Tuple[bool, str]:
-        """Toggle mute"""
-        return self.run('(New-Object -ComObject WScript.Shell).SendKeys([char]173)')
-    
-    def create_desktop_shortcut(self, name: str, target: str, icon: str = None) -> Tuple[bool, str]:
-        """Create a desktop shortcut"""
-        desktop = os.path.expandvars(r"%USERPROFILE%\Desktop")
-        shortcut_path = os.path.join(desktop, f"{name}.lnk")
-        
-        ps_script = f'''
-$WshShell = New-Object -comObject WScript.Shell
-$Shortcut = $WshShell.CreateShortcut("{shortcut_path}")
-$Shortcut.TargetPath = "{target}"
-{('$Shortcut.IconLocation = "' + icon + '"') if icon else ''}
-$Shortcut.Save()
-'''
-        return self.run(ps_script)
 
-# Global PowerShell manager
 PS_MANAGER = PowerShellManager()
-
-# ───────────────────────────────────────────────────────────────────────────────
-# CLOUD SYNC
-# ───────────────────────────────────────────────────────────────────────────────
-
-class CloudSync:
-    """Cloud synchronization for skills and sessions"""
-    
-    def __init__(self):
-        self.enabled = CONFIG.cloud_sync_enabled
-        self.provider = CONFIG.cloud_provider
-    
-    def sync_to_cloud(self, local_path: Path, remote_name: str = None) -> bool:
-        """Sync local file/folder to cloud"""
-        if not self.enabled:
-            return False
-        
-        # Placeholder for cloud sync implementations
-        # Would integrate with Dropbox, Google Drive, OneDrive APIs
-        
-        if self.provider == "dropbox":
-            # Dropbox API integration
-            pass
-        elif self.provider == "gdrive":
-            # Google Drive API integration
-            pass
-        elif self.provider == "onedrive":
-            # OneDrive API integration
-            pass
-        
-        return False
-    
-    def backup_skills(self) -> bool:
-        """Backup skills directory to cloud"""
-        return self.sync_to_cloud(SKILLS_DIR, "screenai_skills")
-    
-    def backup_sessions(self) -> bool:
-        """Backup session logs to cloud"""
-        return self.sync_to_cloud(LOGS_DIR, "screenai_sessions")
-
-CLOUD_SYNC = CloudSync()
-
-# ───────────────────────────────────────────────────────────────────────────────
-# SKILLS SYSTEM
-# ───────────────────────────────────────────────────────────────────────────────
-
-class SkillManager:
-    def __init__(self):
-        self.skills_dir = SKILLS_DIR
-        self.skills_dir.mkdir(exist_ok=True)
-    
-    def save_skill(self, name: str, actions: List[Dict], description: str = ""):
-        skill_file = self.skills_dir / f"{name}.json"
-        skill_data = {
-            "name": name,
-            "description": description,
-            "created": datetime.now().isoformat(),
-            "screen_size": pyautogui.size(),
-            "actions": actions
-        }
-        with open(skill_file, 'w') as f:
-            json.dump(skill_data, f, indent=2)
-        
-        # Auto-backup to cloud if enabled
-        if CONFIG.cloud_sync_enabled:
-            CLOUD_SYNC.backup_skills()
-        
-        return skill_file
-    
-    def load_skill(self, name: str) -> Optional[Dict]:
-        skill_file = self.skills_dir / f"{name}.json"
-        if not skill_file.exists():
-            return None
-        with open(skill_file, 'r') as f:
-            return json.load(f)
-    
-    def list_skills(self) -> List[Dict]:
-        skills = []
-        for skill_file in sorted(self.skills_dir.glob("*.json")):
-            with open(skill_file, 'r') as f:
-                data = json.load(f)
-                skills.append({
-                    "name": data.get("name"),
-                    "description": data.get("description", ""),
-                    "created": data.get("created"),
-                    "actions_count": len(data.get("actions", []))
-                })
-        return skills
-    
-    def execute_skill(self, name: str, speed: float = 1.0, status_cb=None):
-        skill = self.load_skill(name)
-        if not skill:
-            if status_cb:
-                status_cb(f"❌ Skill not found: {name}")
-            return False
-        
-        if status_cb:
-            status_cb(f"🔧 Executing skill: {name}")
-        
-        saved_size = skill.get("screen_size")
-        current_size = pyautogui.size()
-        if saved_size and saved_size != list(current_size):
-            if status_cb:
-                status_cb(f"⚠️ Screen size mismatch: {saved_size} vs {current_size}")
-        
-        actions = skill.get("actions", [])
-        for i, action_data in enumerate(actions, 1):
-            if not AGENT_RUNNING:
-                break
-            
-            action = action_data.get("action", {})
-            if status_cb:
-                status_cb(f"[{i}/{len(actions)}] {action.get('action')}")
-            
-            execute_action(action)
-            time.sleep(0.5 / speed)
-        
-        if status_cb:
-            status_cb(f"✅ Skill '{name}' completed")
-        return True
-
-SKILL_MANAGER = SkillManager()
 
 # ───────────────────────────────────────────────────────────────────────────────
 # SCREEN CAPTURE
 # ───────────────────────────────────────────────────────────────────────────────
 
-def capture_screen(save_copy=False, monitor_index=None):
+def capture_screen(save_copy=False, monitor_index=None, overlay_path: str = None):
     if monitor_index is None:
         monitor_index = CONFIG.monitor_index
     
@@ -619,10 +843,10 @@ def capture_screen(save_copy=False, monitor_index=None):
         return base64.b64encode(f.read()).decode('utf-8'), screenshot_copy
 
 # ───────────────────────────────────────────────────────────────────────────────
-# VISION BRAIN (Enhanced with PowerShell context)
+# VISION BRAIN
 # ───────────────────────────────────────────────────────────────────────────────
 
-def get_next_action(screenshot_b64, goal, history=None, ps_context: Dict = None):
+def get_next_action(screenshot_b64, goal, history=None):
     client = OpenAI(api_key=CONFIG.api_key, base_url=CONFIG.base_url)
     
     with mss.mss() as sct:
@@ -632,26 +856,14 @@ def get_next_action(screenshot_b64, goal, history=None, ps_context: Dict = None)
         offset_x = monitor["left"]
         offset_y = monitor["top"]
     
-    # Build system prompt with PowerShell capabilities
-    ps_capabilities = ""
-    if ps_context:
-        ps_capabilities = f"""
-POWERShell CAPABILITIES (use when appropriate):
-- Launch apps fast: Use 'launch_app' action with app_name
-- System info available: {json.dumps(ps_context.get('system_info', {}))}
-- Installed apps: {len(ps_context.get('apps', {}))} cached
-"""
-    
     system_prompt = f'''You are ScreenAI.
 
 MONITOR: {screen_w}x{screen_h} pixels
 OFFSET: ({offset_x}, {offset_y})
 
-{ps_capabilities}
-
 RESPONSE FORMAT (JSON):
 {{
-    "thought": "What you see and plan",
+    "thought": "What you see",
     "action": "click|double_click|right_click|move|drag|scroll|type|hotkey|press|launch_app|powershell|stop",
     "x": integer, "y": integer,
     "text": "for typing",
@@ -663,12 +875,7 @@ RESPONSE FORMAT (JSON):
     "ps_command": "for powershell",
     "stop": false,
     "reason": "if stopping"
-}}
-
-TIPS:
-- Use 'launch_app' for opening known applications (faster than clicking)
-- Use 'powershell' for system operations (volume, processes, etc.)
-'''
+}}'''
 
     user_text = f"Goal: {goal}"
     if history:
@@ -701,7 +908,7 @@ TIPS:
         return {"action": "stop", "stop": True, "reason": f"Error: {e}"}
 
 # ───────────────────────────────────────────────────────────────────────────────
-# ACTION EXECUTION (Enhanced)
+# ACTION EXECUTION
 # ───────────────────────────────────────────────────────────────────────────────
 
 def execute_action(action) -> Tuple[bool, str]:
@@ -722,7 +929,6 @@ def execute_action(action) -> Tuple[bool, str]:
             abs_y = offset_y + y
             pyautogui.moveTo(abs_x, abs_y, duration=action.get("duration", 0.3))
         
-        # Standard actions
         if act == "click":
             pyautogui.click(button=action.get("button", "left"))
             return True, f"Click ({x},{y})"
@@ -755,13 +961,10 @@ def execute_action(action) -> Tuple[bool, str]:
         elif act == "press":
             pyautogui.press(action.get("key", ""))
             return True, f"Press {action.get('key')}"
-        
-        # PowerShell-enhanced actions
         elif act == "launch_app":
             app_name = action.get("app_name", "")
             success, msg = PS_MANAGER.launch_app(app_name)
             return success, f"Launch: {msg}"
-        
         elif act == "powershell":
             command = action.get("ps_command", "")
             success, output = PS_MANAGER.run(command)
@@ -772,84 +975,132 @@ def execute_action(action) -> Tuple[bool, str]:
         return True, f"Error: {str(e)}"
 
 # ───────────────────────────────────────────────────────────────────────────────
-# AGENT LOOP
+# PLAN EXECUTION ENGINE
 # ───────────────────────────────────────────────────────────────────────────────
 
-def run_agent_background(goal, max_cycles=None, delay=None, status_cb=None):
-    global AGENT_RUNNING, CURRENT_GOAL
+def execute_plan_step(step: PlanStep, status_cb=None) -> bool:
+    """Execute a single plan step"""
+    global STEP_CONFIRMED
     
-    AGENT_RUNNING = True
-    CURRENT_GOAL = goal
-    
-    max_cycles = max_cycles or CONFIG.max_cycles
-    delay = delay or CONFIG.delay
+    step.status = StepStatus.IN_PROGRESS
     
     if status_cb:
-        status_cb(f"🎯 Starting: {goal}")
+        status_cb(f"▶️ Step {step.number}: {step.description}")
     
-    if not CONFIG.api_key:
+    # Wait for confirmation if needed
+    if CONFIG.confirm_each_step or step.details.get("confirmation_needed"):
         if status_cb:
-            status_cb("❌ No API key set")
-        AGENT_RUNNING = False
-        return
+            status_cb(f"⏸️ Step {step.number}: Press {CONFIG.hotkey_confirm} to confirm")
+        STEP_CONFIRMED.clear()
+        STEP_CONFIRMED.wait(timeout=60)  # Wait up to 60 seconds
+        if not STEP_CONFIRMED.is_set():
+            if status_cb:
+                status_cb(f"⏭️ Step {step.number}: Timeout, skipping")
+            step.status = StepStatus.SKIPPED
+            return False
     
-    # Prepare PowerShell context
-    ps_context = {
-        "apps": PS_MANAGER.apps_cache,
-        "system_info": PS_MANAGER.get_system_info()
-    }
-    
-    history = []
+    # Execute based on action type
+    success = False
+    result = ""
     
     try:
-        for cycle in range(1, max_cycles + 1):
-            if not AGENT_RUNNING:
-                if status_cb:
-                    status_cb("🛑 Stopped by user")
-                break
-            
-            if status_cb:
-                status_cb(f"[{cycle}/{max_cycles}] Capturing...")
-            
-            screenshot_b64, _ = capture_screen(False)
-            
-            if status_cb:
-                status_cb(f"[{cycle}/{max_cycles}] Thinking...")
-            
-            action = get_next_action(screenshot_b64, goal, history, ps_context)
-            thought = action.get("thought", "")
-            
-            if status_cb:
-                status_cb(f"[{cycle}/{max_cycles}] {thought[:50]}...")
-            
-            cont, msg = execute_action(action)
-            
-            if status_cb:
-                status_cb(f"[{cycle}/{max_cycles}] → {msg}")
-            
-            history.append({"action": action.get("action"), "result": msg})
-            
-            if not cont:
-                if status_cb:
-                    status_cb(f"✅ Complete: {msg}")
-                break
-            
-            time.sleep(delay)
+        if step.action_type == "launch_app":
+            app_name = step.details.get("app_name", "")
+            success, result = PS_MANAGER.launch_app(app_name)
+        
+        elif step.action_type == "powershell":
+            command = step.details.get("ps_command", "")
+            success, result = PS_MANAGER.run(command)
+        
+        elif step.action_type == "install":
+            package = step.details.get("package", "")
+            if CONFIG.prefer_free_tools:
+                success, result = PS_MANAGER.install_via_winget(package)
+            else:
+                # Open browser to download page
+                browser = PS_MANAGER.find_app(CONFIG.default_browser)
+                if browser:
+                    search_query = step.details.get("search_query", package)
+                    url = f"https://www.google.com/search?q={search_query}+download"
+                    subprocess.Popen(f'start {CONFIG.default_browser} "{url}"', shell=True)
+                    success = True
+                    result = f"Opened browser to search for {package}"
+        
+        elif step.action_type == "vision":
+            # Use AI vision for this step
+            screenshot_b64, _ = capture_screen()
+            action = get_next_action(screenshot_b64, step.description)
+            success, result = execute_action(action)
+        
+        elif step.action_type == "manual":
+            # User needs to do this manually
+            messagebox.showinfo("Manual Step Required", step.description)
+            success = True
+            result = "Completed manually by user"
         
         else:
-            if status_cb:
-                status_cb("⏹️ Max cycles reached")
+            result = f"Unknown action type: {step.action_type}"
+            success = False
     
     except Exception as e:
-        if status_cb:
-            status_cb(f"💥 Error: {e}")
+        success = False
+        result = f"Error: {str(e)}"
     
-    finally:
-        AGENT_RUNNING = False
-        CURRENT_GOAL = ""
+    step.result = result
+    step.status = StepStatus.COMPLETED if success else StepStatus.FAILED
+    
+    if status_cb:
+        status_cb(f"{'✅' if success else '❌'} Step {step.number}: {result[:50]}")
+    
+    return success
 
-def stop_agent():
-    global AGENT_RUNNING
+def run_agent_with_plan(goal: str, status_cb=None):
+    """Execute goal using planning engine"""
+    global AGENT_RUNNING, STEP_CONFIRMED
+    
+    AGENT_RUNNING = True
+    
+    if status_cb:
+        status_cb(f"🎯 Planning: {goal}")
+    
+    # Create plan
+    plan = PLANNER.create_plan(goal, PS_MANAGER.apps_cache)
+    
+    if status_cb:
+        status_cb(f"📋 Plan created: {len(plan.steps)} steps, ~{plan.estimated_time}")
+        for step in plan.steps:
+            status_cb(f"   {step.number}. {step.description}")
+    
+    # Execute steps
+    all_success = True
+    for step in plan.steps:
+        if not AGENT_RUNNING:
+            if status_cb:
+                status_cb("🛑 Stopped by user")
+            break
+        
+        # Show visual overlay if enabled
+        if CONFIG.visual_confirmation and plan:
+            overlay_path = ProgressOverlay.create_overlay_screenshot(plan, step.number)
+            # Could display overlay here
+        
+        success = execute_plan_step(step, status_cb)
+        if not success:
+            all_success = False
+            if step.details.get("critical", False):
+                if status_cb:
+                    status_cb("❌ Critical step failed, aborting plan")
+                break
+        
+        time.sleep(CONFIG.delay)
+    
+    # Save final plan state
+    PLANNER.save_plan(plan)
+    
+    if status_cb:
+        completed, total = PLANNER.get_progress()
+        status_cb(f"✅ Plan complete: {completed}/{total} steps done")
+    
     AGENT_RUNNING = False
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -860,7 +1111,7 @@ class ScreenAITray:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("ScreenAI")
-        self.root.geometry("500x600")
+        self.root.geometry("600x700")
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
         
         self.status_text = tk.StringVar(value="Ready")
@@ -900,41 +1151,58 @@ class ScreenAITray:
         btn_frame = tk.Frame(content, bg="#1e1e1e")
         btn_frame.pack(fill=tk.X, pady=10)
         
-        tk.Button(btn_frame, text="▶️ Start", command=self.start_agent,
+        tk.Button(btn_frame, text="▶️ Start (With Plan)", command=self.start_agent,
                  bg="#0e639c", fg="white", font=("Segoe UI", 10),
+                 padx=15, pady=5).pack(side=tk.LEFT, padx=3)
+        
+        tk.Button(btn_frame, text="👁️ Vision Only", command=self.start_vision_only,
+                 bg="#3c3c3c", fg="white", font=("Segoe UI", 10),
                  padx=15, pady=5).pack(side=tk.LEFT, padx=3)
         
         tk.Button(btn_frame, text="⏹️ Stop", command=self.stop_agent,
                  bg="#c75450", fg="white", font=("Segoe UI", 10),
                  padx=15, pady=5).pack(side=tk.LEFT, padx=3)
         
-        tk.Button(btn_frame, text="🔧 Skills", command=self.show_skills,
-                 bg="#3c3c3c", fg="white", font=("Segoe UI", 10),
-                 padx=15, pady=5).pack(side=tk.LEFT, padx=3)
+        # Planning options
+        plan_frame = tk.LabelFrame(content, text="Planning Options", 
+                                   bg="#1e1e1e", fg="white", font=("Segoe UI", 9))
+        plan_frame.pack(fill=tk.X, pady=5)
         
-        tk.Button(btn_frame, text="📱 Apps", command=self.scan_apps,
-                 bg="#3c3c3c", fg="white", font=("Segoe UI", 10),
-                 padx=15, pady=5).pack(side=tk.LEFT, padx=3)
+        self.planning_var = tk.BooleanVar(value=CONFIG.planning_enabled)
+        self.confirm_var = tk.BooleanVar(value=CONFIG.confirm_each_step)
+        self.visual_var = tk.BooleanVar(value=CONFIG.visual_confirmation)
         
-        # PowerShell quick actions
-        ps_frame = tk.LabelFrame(content, text="PowerShell Quick Actions", 
+        tk.Checkbutton(plan_frame, text="Enable Planning", variable=self.planning_var,
+                      bg="#1e1e1e", fg="white", selectcolor="#2d2d2d",
+                      activebackground="#1e1e1e", activeforeground="white").pack(anchor=tk.W, padx=5)
+        
+        tk.Checkbutton(plan_frame, text="Confirm Each Step", variable=self.confirm_var,
+                      bg="#1e1e1e", fg="white", selectcolor="#2d2d2d",
+                      activebackground="#1e1e1e", activeforeground="white").pack(anchor=tk.W, padx=5)
+        
+        tk.Checkbutton(plan_frame, text="Visual Overlay", variable=self.visual_var,
+                      bg="#1e1e1e", fg="white", selectcolor="#2d2d2d",
+                      activebackground="#1e1e1e", activeforeground="white").pack(anchor=tk.W, padx=5)
+        
+        # PowerShell actions
+        ps_frame = tk.LabelFrame(content, text="PowerShell Tools", 
                                   bg="#1e1e1e", fg="white", font=("Segoe UI", 9))
         ps_frame.pack(fill=tk.X, pady=5)
         
         ps_btn_frame = tk.Frame(ps_frame, bg="#1e1e1e")
         ps_btn_frame.pack(fill=tk.X, padx=5, pady=5)
         
-        tk.Button(ps_btn_frame, text="🔇 Mute", command=lambda: self.ps_action("mute"),
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=2)
+        tk.Button(ps_btn_frame, text="📱 Scan Apps", command=self.scan_apps,
+                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
         
-        tk.Button(ps_btn_frame, text="🔊 Vol+", command=lambda: self.ps_action("vol_up"),
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=2)
+        tk.Button(ps_btn_frame, text="🔧 Services", command=self.show_services,
+                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
         
-        tk.Button(ps_btn_frame, text="📊 System", command=lambda: self.ps_action("sysinfo"),
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=2)
+        tk.Button(ps_btn_frame, text="📅 Tasks", command=self.show_tasks,
+                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
         
-        tk.Button(ps_btn_frame, text="🔄 Rescan", command=self.scan_apps,
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=2)
+        tk.Button(ps_btn_frame, text="🪟 Windows", command=self.show_windows,
+                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
         
         # Status log
         tk.Label(content, text="Status Log:", font=("Segoe UI", 10),
@@ -947,14 +1215,10 @@ class ScreenAITray:
         self.log_text.pack(fill=tk.BOTH, expand=True)
         
         # Hotkey info
-        tk.Label(content, text=f"Hotkeys: {CONFIG.hotkey_trigger}=Start  {CONFIG.hotkey_stop}=Stop  {CONFIG.hotkey_skill}=Quick Skill",
+        tk.Label(content, text=f"Hotkeys: {CONFIG.hotkey_trigger}=Start  {CONFIG.hotkey_stop}=Stop  {CONFIG.hotkey_confirm}=Confirm Step",
                 font=("Segoe UI", 8), bg="#1e1e1e", fg="#888888").pack(anchor=tk.W, pady=5)
         
         self.setup_tray()
-        
-        # Auto-scan apps on startup
-        if not PS_MANAGER.apps_cache:
-            self.log("📱 No app cache found. Click 'Rescan' to scan installed apps.")
     
     def setup_tray(self):
         try:
@@ -990,11 +1254,18 @@ class ScreenAITray:
         try:
             hotkey_keyboard.add_hotkey(CONFIG.hotkey_trigger, self.start_agent)
             hotkey_keyboard.add_hotkey(CONFIG.hotkey_stop, self.stop_agent)
-            hotkey_keyboard.add_hotkey(CONFIG.hotkey_skill, self.quick_skill)
+            hotkey_keyboard.add_hotkey(CONFIG.hotkey_confirm, self.confirm_step)
         except Exception as e:
             self.log(f"⚠️ Hotkey error: {e}")
     
+    def confirm_step(self):
+        """Confirm current step"""
+        global STEP_CONFIRMED
+        STEP_CONFIRMED.set()
+        self.log("✅ Step confirmed")
+    
     def start_agent(self):
+        """Start agent with planning"""
         global AGENT_THREAD
         
         if AGENT_RUNNING:
@@ -1006,69 +1277,116 @@ class ScreenAITray:
             self.log("❌ Enter a goal first")
             return
         
-        self.log(f"🚀 Starting: {goal}")
+        # Update config from UI
+        CONFIG.planning_enabled = self.planning_var.get()
+        CONFIG.confirm_each_step = self.confirm_var.get()
+        CONFIG.visual_confirmation = self.visual_var.get()
+        
+        self.log(f"🚀 Starting with planning: {goal}")
         
         AGENT_THREAD = threading.Thread(
-            target=run_agent_background,
-            args=(goal, None, None, self.update_status),
+            target=run_agent_with_plan,
+            args=(goal, self.update_status),
             daemon=True
         )
         AGENT_THREAD.start()
     
+    def start_vision_only(self):
+        """Start agent without planning (vision only)"""
+        global AGENT_THREAD
+        
+        if AGENT_RUNNING:
+            self.log("⚠️ Agent already running")
+            return
+        
+        goal = self.goal_text.get().strip()
+        if not goal:
+            self.log("❌ Enter a goal first")
+            return
+        
+        self.log(f"🚀 Starting (vision only): {goal}")
+        
+        # Run old-style agent
+        AGENT_THREAD = threading.Thread(
+            target=self._run_vision_only,
+            args=(goal,),
+            daemon=True
+        )
+        AGENT_THREAD.start()
+    
+    def _run_vision_only(self, goal):
+        """Legacy vision-only mode"""
+        global AGENT_RUNNING
+        AGENT_RUNNING = True
+        
+        history = []
+        for cycle in range(1, CONFIG.max_cycles + 1):
+            if not AGENT_RUNNING:
+                break
+            
+            self.update_status(f"[{cycle}] Capturing...")
+            screenshot_b64, _ = capture_screen()
+            
+            self.update_status(f"[{cycle}] Thinking...")
+            action = get_next_action(screenshot_b64, goal, history)
+            
+            cont, msg = execute_action(action)
+            self.update_status(f"[{cycle}] → {msg}")
+            
+            history.append({"action": action.get("action"), "result": msg})
+            
+            if not cont:
+                break
+            
+            time.sleep(CONFIG.delay)
+        
+        AGENT_RUNNING = False
+    
     def stop_agent(self):
-        stop_agent_func()
+        global AGENT_RUNNING
+        AGENT_RUNNING = False
         self.log("🛑 Stopping agent...")
     
-    def quick_skill(self):
-        skills = SKILL_MANAGER.list_skills()
-        if skills:
-            skill_name = skills[0]["name"]
-            self.log(f"🔧 Quick skill: {skill_name}")
-            threading.Thread(
-                target=SKILL_MANAGER.execute_skill,
-                args=(skill_name, 1.0, self.update_status),
-                daemon=True
-            ).start()
-        else:
-            self.log("❌ No skills saved")
-    
-    def show_skills(self):
-        skills = SKILL_MANAGER.list_skills()
-        self.log(f"🔧 Available skills: {len(skills)}")
-        for skill in skills:
-            self.log(f"  • {skill['name']}: {skill['description']}")
-    
     def scan_apps(self):
-        """Scan for installed apps"""
         self.log("📱 Scanning installed apps...")
         threading.Thread(target=self._do_scan_apps, daemon=True).start()
     
     def _do_scan_apps(self):
         apps = PS_MANAGER.scan_installed_apps()
         self.log(f"✅ Found {len(apps)} apps")
-        # Show sample
         for name in list(apps.keys())[:5]:
             self.log(f"  • {name}")
         if len(apps) > 5:
             self.log(f"  ... and {len(apps) - 5} more")
     
-    def ps_action(self, action):
-        """PowerShell quick action"""
-        if action == "mute":
-            success, msg = PS_MANAGER.mute()
-            self.log(f"🔇 Mute: {msg}")
-        elif action == "vol_up":
-            # Send volume up key multiple times
-            for _ in range(5):
-                pyautogui.press('volumeup')
-            self.log("🔊 Volume up")
-        elif action == "sysinfo":
-            info = PS_MANAGER.get_system_info()
-            self.log(f"📊 System: {info.get('os', 'Unknown')}")
-            self.log(f"   Memory: {info.get('memory_gb', '?')} GB")
-            self.log(f"   Resolution: {info.get('resolution', '?')}")
-            if info.get('gpus'):
-                self.log(f"   GPU: {info['gpus'][0]}")
+    def show_services(self):
+        self.log("🔧 Listing services...")
+        threading.Thread(target=self._do_show_services, daemon=True).start()
+    
+    def _do_show_services(self):
+        services = PS_MANAGER.list_services()[:10]
+        for svc in services:
+            self.log(f"  • {svc.get('DisplayName', 'Unknown')}: {svc.get('Status', '?')}")
+    
+    def show_tasks(self):
+        self.log("📅 Listing scheduled tasks...")
+        threading.Thread(target=self._do_show_tasks, daemon=True).start()
+    
+    def _do_show_tasks(self):
+        tasks = PS_MANAGER.list_scheduled_tasks()[:10]
+        for task in tasks:
+            self.log(f"  • {task.get('TaskName', 'Unknown')}: {task.get('State', '?')}")
+    
+    def show_windows(self):
+        self.log("🪟 Listing windows...")
+        threading.Thread(target=self._do_show_windows, daemon=True).start()
+    
+    def _do_show_windows(self):
+        windows = PS_MANAGER.list_windows()[:10]
+        for win in windows:
+            title = win.get('MainWindowTitle', '')
+            if title:
+                self.log(f"  • {win.get('ProcessName', '?')}: {title[:40]}")
     
     def update_status(self, message):
         self.status_text.set(message[:30])
@@ -1087,7 +1405,8 @@ class ScreenAITray:
         self.root.withdraw()
     
     def exit_app(self):
-        stop_agent_func()
+        global AGENT_RUNNING
+        AGENT_RUNNING = False
         if hasattr(self, 'tray_icon'):
             self.tray_icon.stop()
         self.root.quit()
@@ -1103,7 +1422,7 @@ class ScreenAITray:
 def main():
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
         goal = sys.argv[1]
-        run_agent_background(goal, status_cb=print)
+        run_agent_with_plan(goal, status_cb=print)
         return
     
     app = ScreenAITray()
