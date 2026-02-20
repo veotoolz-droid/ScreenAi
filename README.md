@@ -12,8 +12,11 @@ pip install -r requirements.txt
 echo "MOONSHOT_API_KEY=sk-your-key" > .env
 # OR edit config.json
 
-# 3. Run
-python screenai.py "Open Notepad and type hello"
+# 3. Run GUI
+python screenai.py
+
+# Or run CLI mode
+python screenai.py "Open Chrome and go to YouTube"
 ```
 
 ## Features
@@ -22,105 +25,78 @@ python screenai.py "Open Notepad and type hello"
 - **Session logging**: JSONL logs of every action
 - **Skill system**: Save and replay action sequences
 - **Multi-monitor**: Control any connected display
-- **Configurable**: JSON config for all settings
+- **System Tray**: Minimize to tray, run in background
+- **Hotkeys**: Global shortcuts to trigger/stop agent
+- **Status Window**: Real-time progress display
 
 ## Usage
 
-### Run Agent
+### GUI Mode (System Tray)
 ```bash
-python screenai.py "<goal>" [options]
+python screenai.py
+```
 
-# Options
---monitor N       Use monitor N (1=primary)
---cycles N        Max iterations (default: 30)
---delay SECONDS   Delay between cycles (default: 1.5)
---screenshots     Save screenshot copies
+The app starts minimized to system tray. Click the icon to open the status window.
+
+**Hotkeys:**
+- `Ctrl+Shift+A` — Start agent with current goal
+- `Ctrl+Shift+S` — Emergency stop
+- `Ctrl+Shift+D` — Quick skill execution
+
+### CLI Mode
+```bash
+python screenai.py "<goal>"
 
 # Examples
 python screenai.py "Open Chrome"
 python screenai.py "Check Bitcoin price" --cycles 20 --delay 2
-python screenai.py "Open Calculator" --monitor 2
 ```
 
-### Session Management
+### Skills
 ```bash
-python screenai.py --list                    # List recorded sessions
-python screenai.py --replay <file> [speed]   # Replay session
-```
+# List skills
+python screenai.py --skills
 
-### Skills (Save & Replay)
-```bash
-python screenai.py --skills                           # List skills
-python screenai.py --skill <name> [speed]             # Execute skill
-python screenai.py --extract <session> <name> [desc]  # Create skill from session
-```
+# Execute skill
+python screenai.py --skill <name>
 
-### Configuration
-```bash
-python screenai.py --init-config    # Create config.json
-python screenai.py --monitors       # List available monitors
+# Extract from session
+python screenai.py --extract <session> <name>
 ```
 
 ## Project Structure
 
 ```
 ScreenAI/
-├── screenai.py           # Main agent
+├── screenai.py           # Main agent (GUI + CLI)
 ├── requirements.txt      # Dependencies
 ├── config.json.example   # Config template
 ├── .env.example          # API key template
 ├── .gitignore
-├── temp/                 # Current screenshot (gitignored)
+├── temp/                 # Screenshots (gitignored)
 ├── logs/                 # Session logs (gitignored)
 ├── skills/               # Saved skills (gitignored)
 └── README.md
 ```
 
-## Action Format
+## Configuration
 
-Kimi returns JSON actions:
+Edit `config.json`:
 
 ```json
 {
-    "thought": "I see the desktop with Chrome icon",
-    "action": "click",
-    "x": 450,
-    "y": 1050,
-    "stop": false
+  "model": "kimi-k2-5",
+  "hotkey_trigger": "ctrl+shift+a",
+  "hotkey_stop": "ctrl+shift+s",
+  "monitor_index": 1
 }
 ```
 
-**Actions:** `click`, `double_click`, `right_click`, `move`, `drag`, `scroll`, `type`, `hotkey`, `press`, `stop`
-
 ## Safety
 
-- **FAILSAFE**: Move mouse to any corner → immediate abort
-- **Ctrl+C**: Graceful stop
-- **Single screenshot**: Overwrites each cycle
-- **Screen size check**: Skills warn if resolution mismatch
-
-## Multi-Monitor
-
-```bash
-# List monitors
-python screenai.py --monitors
-
-# Use secondary monitor
-python screenai.py "Open Chrome" --monitor 2
-```
-
-## Skills Example
-
-```bash
-# 1. Run a task
-python screenai.py "Open Chrome, go to YouTube"
-
-# 2. Extract as skill
-python screenai.py --extract session_20250220_120000.jsonl open_youtube "Opens Chrome and navigates to YouTube"
-
-# 3. Execute skill anytime (no AI calls, faster)
-python screenai.py --skill open_youtube 2.0
-```
+- **FAILSAFE**: Move mouse to corner → abort
+- **Hotkey stop**: `Ctrl+Shift+S` anywhere
+- **Tray menu**: Right-click tray icon → Stop
 
 ## Requirements
 

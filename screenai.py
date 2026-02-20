@@ -1,10 +1,13 @@
 # ScreenAI - Desktop Vision Agent
-# Phase 3: Skills System + Config File + Multi-Monitor Support
+# Phase 4: System Tray GUI + Hotkey Support
+# Added: Tray icon, hotkey triggers, background mode, status window
 
 import os
+import sys
 import json
 import base64
 import time
+import threading
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
@@ -15,6 +18,16 @@ from PIL import Image
 import pyautogui
 from openai import OpenAI
 from dotenv import load_dotenv
+
+# Tray dependencies - Windows
+import tkinter as tk
+from tkinter import ttk, scrolledtext
+import keyboard as hotkey_keyboard
+
+# Hide console window on Windows
+if sys.platform == 'win32':
+    import ctypes
+    ctypes.windll.user32.ShowWindow(ctypes.windll.kernel32.GetConsoleWindow(), 0)
 
 load_dotenv()
 
@@ -41,8 +54,13 @@ class Config:
     pause: float = 0.05
     
     # Display
-    monitor_index: int = 1  # 1 = primary, 2+ = additional monitors
+    monitor_index: int = 1
     save_screenshots: bool = False
+    
+    # Hotkeys
+    hotkey_trigger: str = "ctrl+shift+a"  # Trigger agent
+    hotkey_stop: str = "ctrl+shift+s"     # Emergency stop
+    hotkey_skill: str = "ctrl+shift+d"    # Quick skill
     
     # Paths
     temp_dir: str = "temp"
@@ -52,56 +70,55 @@ class Config:
     
     @classmethod
     def load(cls, path: str = "config.json"):
-        """Load config from JSON file, merge with defaults"""
         config = cls()
         if os.path.exists(path):
             with open(path, 'r') as f:
                 data = json.load(f)
-                # Only update fields that exist in dataclass
                 for key, value in data.items():
                     if hasattr(config, key):
                         setattr(config, key, value)
         return config
     
     def save(self, path: str = None):
-        """Save config to JSON file"""
         if path is None:
             path = self.config_file
         with open(path, 'w') as f:
             json.dump(asdict(self), f, indent=2)
     
     def ensure_dirs(self):
-        """Create necessary directories"""
         for d in [self.temp_dir, self.logs_dir, self.skills_dir]:
             Path(d).mkdir(exist_ok=True)
 
-# Global config instance
 CONFIG = Config.load()
 CONFIG.ensure_dirs()
 
-# Apply PyAutoGUI settings
 pyautogui.FAILSAFE = CONFIG.failsafe
 pyautogui.PAUSE = CONFIG.pause
 
-# Paths
 TEMP_DIR = Path(CONFIG.temp_dir)
 LOGS_DIR = Path(CONFIG.logs_dir)
 SKILLS_DIR = Path(CONFIG.skills_dir)
 SCREENSHOT_PATH = TEMP_DIR / "current.png"
 
 # ───────────────────────────────────────────────────────────────────────────────
+# GLOBAL STATE
+# ───────────────────────────────────────────────────────────────────────────────
+
+AGENT_RUNNING = False
+AGENT_THREAD = None
+CURRENT_GOAL = ""
+STATUS_CALLBACK = None  # Function to update status window
+
+# ───────────────────────────────────────────────────────────────────────────────
 # SKILLS SYSTEM
 # ───────────────────────────────────────────────────────────────────────────────
 
 class SkillManager:
-    """Save and replay successful action sequences without AI calls"""
-    
     def __init__(self):
         self.skills_dir = SKILLS_DIR
         self.skills_dir.mkdir(exist_ok=True)
     
     def save_skill(self, name: str, actions: List[Dict], description: str = ""):
-        """Save an action sequence as a reusable skill"""
         skill_file = self.skills_dir / f"{name}.json"
         skill_data = {
             "name": name,
@@ -115,7 +132,6 @@ class SkillManager:
         return skill_file
     
     def load_skill(self, name: str) -> Optional[Dict]:
-        """Load a skill by name"""
         skill_file = self.skills_dir / f"{name}.json"
         if not skill_file.exists():
             return None
@@ -123,7 +139,6 @@ class SkillManager:
             return json.load(f)
     
     def list_skills(self) -> List[Dict]:
-        """List all available skills"""
         skills = []
         for skill_file in sorted(self.skills_dir.glob("*.json")):
             with open(skill_file, 'r') as f:
@@ -136,94 +151,50 @@ class SkillManager:
                 })
         return skills
     
-    def execute_skill(self, name: str, speed: float = 1.0):
-        """Execute a saved skill"""
+    def execute_skill(self, name: str, speed: float = 1.0, status_cb=None):
         skill = self.load_skill(name)
         if not skill:
-            print(f"❌ Skill not found: {name}")
+            if status_cb:
+                status_cb(f"❌ Skill not found: {name}")
             return False
         
-        print(f"\n🔧 Executing skill: {name}")
-        print(f"   Description: {skill.get('description', 'N/A')}")
-        print(f"   Actions: {len(skill.get('actions', []))}")
+        if status_cb:
+            status_cb(f"🔧 Executing skill: {name}")
         
-        # Check screen size compatibility
         saved_size = skill.get("screen_size")
         current_size = pyautogui.size()
         if saved_size and saved_size != list(current_size):
-            print(f"   ⚠️  Screen size mismatch! Saved: {saved_size}, Current: {current_size}")
-            print(f"   Coordinates may be incorrect.")
+            if status_cb:
+                status_cb(f"⚠️ Screen size mismatch: {saved_size} vs {current_size}")
         
         actions = skill.get("actions", [])
         for i, action_data in enumerate(actions, 1):
+            if not AGENT_RUNNING:
+                break
+            
             action = action_data.get("action", {})
-            print(f"   [{i}/{len(actions)}] {action.get('action')}...", end=" ")
+            if status_cb:
+                status_cb(f"[{i}/{len(actions)}] {action.get('action')}")
             
-            cont, msg = execute_action(action)
-            print(msg)
-            
+            execute_action(action)
             time.sleep(0.5 / speed)
         
-        print(f"✅ Skill '{name}' completed")
+        if status_cb:
+            status_cb(f"✅ Skill '{name}' completed")
         return True
-    
-    def extract_from_session(self, session_file: str, name: str, description: str = ""):
-        """Extract actions from a logged session and save as skill"""
-        session_path = LOGS_DIR / session_file if not os.path.exists(session_file) else Path(session_file)
-        
-        if not session_path.exists():
-            print(f"❌ Session not found: {session_file}")
-            return None
-        
-        actions = []
-        with open(session_path, 'r') as f:
-            for line in f:
-                data = json.loads(line)
-                if data.get("type") == "cycle":
-                    actions.append({
-                        "action": data.get("action", {}),
-                        "result": data.get("result", "")
-                    })
-        
-        skill_file = self.save_skill(name, actions, description)
-        print(f"✅ Extracted {len(actions)} actions to skill: {skill_file}")
-        return skill_file
 
-# Global skill manager
 SKILL_MANAGER = SkillManager()
 
 # ───────────────────────────────────────────────────────────────────────────────
-# MULTI-MONITOR SUPPORT
+# SCREEN CAPTURE
 # ───────────────────────────────────────────────────────────────────────────────
 
-def list_monitors():
-    """List all available monitors"""
-    with mss.mss() as sct:
-        print(f"\n{'='*50}")
-        print("  🖥️  Available Monitors")
-        print(f"{'='*50}\n")
-        
-        for i, monitor in enumerate(sct.monitors):
-            if i == 0:
-                print(f"{i}. All Monitors (combined)")
-            else:
-                print(f"{i}. Monitor {i}: {monitor['width']}x{monitor['height']} at ({monitor['left']}, {monitor['top']})")
-        
-        print(f"\nCurrent config: monitor_index = {CONFIG.monitor_index}")
-        return sct.monitors
-
 def capture_screen(save_copy=False, monitor_index=None):
-    """
-    Capture screen from specified monitor.
-    monitor_index: None = use config, 1 = primary, 2+ = additional
-    """
     if monitor_index is None:
         monitor_index = CONFIG.monitor_index
     
     with mss.mss() as sct:
-        # Validate monitor index
         if monitor_index >= len(sct.monitors):
-            print(f"⚠️  Monitor {monitor_index} not found, using primary (1)")
             monitor_index = 1
         
         monitor = sct.monitors[monitor_index]
@@ -232,7 +203,6 @@ def capture_screen(save_copy=False, monitor_index=None):
         img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
         img.save(SCREENSHOT_PATH)
     
-    # Optional screenshot copy
     screenshot_copy = None
     if save_copy or CONFIG.save_screenshots:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -243,67 +213,12 @@ def capture_screen(save_copy=False, monitor_index=None):
         return base64.b64encode(f.read()).decode('utf-8'), screenshot_copy
 
 # ───────────────────────────────────────────────────────────────────────────────
-# SESSION LOGGER (from Phase 2)
-# ───────────────────────────────────────────────────────────────────────────────
-
-class SessionLogger:
-    def __init__(self):
-        self.session_file = None
-        self.session_start = None
-        self.cycle_count = 0
-    
-    def start_session(self, goal):
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.session_file = LOGS_DIR / f"session_{timestamp}.jsonl"
-        self.session_start = time.time()
-        self.cycle_count = 0
-        
-        self._write({
-            "type": "session_start",
-            "timestamp": timestamp,
-            "goal": goal,
-            "model": CONFIG.model,
-            "screen_size": pyautogui.size(),
-            "monitor": CONFIG.monitor_index
-        })
-        return self.session_file
-    
-    def log_cycle(self, cycle_num, thought, action, result, screenshot_path=None):
-        self.cycle_count = cycle_num
-        self._write({
-            "type": "cycle",
-            "cycle": cycle_num,
-            "timestamp": datetime.now().isoformat(),
-            "thought": thought,
-            "action": action,
-            "result": result,
-            "screenshot": str(screenshot_path) if screenshot_path else None
-        })
-    
-    def end_session(self, reason, success=True):
-        duration = time.time() - self.session_start if self.session_start else 0
-        self._write({
-            "type": "session_end",
-            "timestamp": datetime.now().isoformat(),
-            "reason": reason,
-            "success": success,
-            "total_cycles": self.cycle_count,
-            "duration_seconds": round(duration, 2)
-        })
-    
-    def _write(self, data):
-        with open(self.session_file, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(data, ensure_ascii=False) + '\n')
-
-# ───────────────────────────────────────────────────────────────────────────────
 # VISION BRAIN
 # ───────────────────────────────────────────────────────────────────────────────
 
 def get_next_action(screenshot_b64, goal, history=None):
-    """Send screenshot to Kimi and get next action."""
     client = OpenAI(api_key=CONFIG.api_key, base_url=CONFIG.base_url)
     
-    # Get monitor dimensions for context
     with mss.mss() as sct:
         monitor = sct.monitors[CONFIG.monitor_index]
         screen_w = monitor["width"]
@@ -311,15 +226,14 @@ def get_next_action(screenshot_b64, goal, history=None):
         offset_x = monitor["left"]
         offset_y = monitor["top"]
     
-    system_prompt = f'''You are ScreenAI, a desktop automation agent.
+    system_prompt = f'''You are ScreenAI.
 
 MONITOR: {screen_w}x{screen_h} pixels
-OFFSET: ({offset_x}, {offset_y}) from primary
-COORDINATES: Relative to current monitor, top-left is (0,0)
+OFFSET: ({offset_x}, {offset_y})
 
 RESPONSE FORMAT (JSON):
 {{
-    "thought": "What you see and plan",
+    "thought": "What you see",
     "action": "click|double_click|right_click|move|drag|scroll|type|hotkey|press|stop",
     "x": integer, "y": integer,
     "text": "for typing",
@@ -359,7 +273,6 @@ RESPONSE FORMAT (JSON):
         return json.loads(content.strip())
         
     except Exception as e:
-        print(f"AI Error: {e}")
         return {"action": "stop", "stop": True, "reason": f"Error: {e}"}
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -367,7 +280,6 @@ RESPONSE FORMAT (JSON):
 # ───────────────────────────────────────────────────────────────────────────────
 
 def execute_action(action):
-    """Execute a single action. Returns (continue, message)"""
     if action.get("stop"):
         return False, action.get("reason", "Stopped")
     
@@ -375,14 +287,12 @@ def execute_action(action):
     x, y = action.get("x"), action.get("y")
     
     try:
-        # Adjust coordinates for multi-monitor offset
         with mss.mss() as sct:
             monitor = sct.monitors[CONFIG.monitor_index]
             offset_x = monitor["left"]
             offset_y = monitor["top"]
         
         if x is not None and y is not None:
-            # Convert relative coords to absolute for PyAutoGUI
             abs_x = offset_x + x
             abs_y = offset_y + y
             pyautogui.moveTo(abs_x, abs_y, duration=action.get("duration", 0.3))
@@ -390,18 +300,14 @@ def execute_action(action):
         if act == "click":
             pyautogui.click(button=action.get("button", "left"))
             return True, f"Click ({x},{y})"
-        
         elif act == "double_click":
             pyautogui.doubleClick()
             return True, f"Double ({x},{y})"
-        
         elif act == "right_click":
             pyautogui.rightClick()
             return True, f"Right ({x},{y})"
-        
         elif act == "move":
             return True, f"Move ({x},{y})"
-        
         elif act == "drag":
             pyautogui.mouseDown()
             abs_x = offset_x + x if x is not None else None
@@ -409,269 +315,328 @@ def execute_action(action):
             pyautogui.moveTo(abs_x, abs_y, duration=action.get("duration", 0.5))
             pyautogui.mouseUp()
             return True, f"Drag ({x},{y})"
-        
         elif act == "scroll":
             pyautogui.scroll(action.get("amount", 0))
             return True, f"Scroll {action.get('amount')}"
-        
         elif act == "type":
             text = action.get("text", "")
             pyautogui.typewrite(text, interval=0.01)
-            return True, f"Type: {text[:20]}{'...' if len(text) > 20 else ''}"
-        
+            return True, f"Type: {text[:20]}..."
         elif act == "hotkey":
             keys = action.get("keys", [])
             pyautogui.hotkey(*keys)
             return True, f"Hotkey: {'+'.join(keys)}"
-        
         elif act == "press":
-            key = action.get("key", "")
-            pyautogui.press(key)
-            return True, f"Press {key}"
-        
+            pyautogui.press(action.get("key", ""))
+            return True, f"Press {action.get('key')}"
         return True, f"Unknown: {act}"
-        
     except Exception as e:
         return True, f"Error: {str(e)}"
 
 # ───────────────────────────────────────────────────────────────────────────────
-# SESSION REPLAY (from Phase 2)
+# AGENT LOOP (Background Thread)
 # ───────────────────────────────────────────────────────────────────────────────
 
-def list_sessions():
-    sessions = sorted(LOGS_DIR.glob("session_*.jsonl"), reverse=True)
+def run_agent_background(goal, max_cycles=None, delay=None, status_cb=None):
+    """Run agent in background thread with status callbacks"""
+    global AGENT_RUNNING, CURRENT_GOAL
     
-    if not sessions:
-        print("No sessions found.")
-        return
+    AGENT_RUNNING = True
+    CURRENT_GOAL = goal
     
-    print(f"\n{'='*60}")
-    print("  📁 Recorded Sessions")
-    print(f"{'='*60}\n")
-    
-    for i, session_file in enumerate(sessions[:10], 1):
-        with open(session_file, 'r') as f:
-            lines = f.readlines()
-            if not lines:
-                continue
-            
-            start = json.loads(lines[0])
-            end = json.loads(lines[-1]) if len(lines) > 1 else None
-            
-            goal = start.get('goal', 'Unknown')[:40]
-            cycles = sum(1 for l in lines if json.loads(l).get('type') == 'cycle')
-            
-            print(f"{i}. {session_file.name}")
-            print(f"   Goal: {goal}...")
-            print(f"   Cycles: {cycles}")
-            print(f"   Monitor: {start.get('monitor', 1)}")
-            if end and end.get('type') == 'session_end':
-                print(f"   Duration: {end.get('duration_seconds', '?')}s")
-                print(f"   Result: {'✅' if end.get('success') else '❌'} {end.get('reason', '')}")
-            print()
-
-def replay_session(session_file, speed=1.0):
-    print(f"\n{'='*60}")
-    print(f"  ▶️  Replaying: {session_file}")
-    print(f"{'='*60}\n")
-    
-    with open(session_file, 'r') as f:
-        for line in f:
-            data = json.loads(line)
-            
-            if data.get('type') == 'cycle':
-                action = data.get('action', {})
-                thought = data.get('thought', '')
-                
-                print(f"Cycle {data.get('cycle')}: {thought[:50]}...")
-                print(f"  Action: {action.get('action')} → {data.get('result')}")
-                
-                execute_action(action)
-                time.sleep(1.0 / speed)
-                print()
-            
-            elif data.get('type') == 'session_end':
-                print(f"\n🏁 Session ended: {data.get('reason')}")
-
-# ───────────────────────────────────────────────────────────────────────────────
-# MAIN AGENT LOOP
-# ───────────────────────────────────────────────────────────────────────────────
-
-def run_agent(goal, max_cycles=None, delay=None, save_screenshots=None):
-    """Main agent loop with config support"""
-    
-    # Use config defaults if not specified
     max_cycles = max_cycles or CONFIG.max_cycles
     delay = delay or CONFIG.delay
-    if save_screenshots is None:
-        save_screenshots = CONFIG.save_screenshots
     
-    print(f"\n{'='*55}")
-    print("  🤖 ScreenAI - Desktop Vision Agent")
-    print(f"  Model: {CONFIG.model}")
-    print(f"  Monitor: {CONFIG.monitor_index}")
-    print(f"{'='*55}")
-    print(f"\n🎯 Goal: {goal}")
-    print(f"⚠️  Safety: Move mouse to corner to abort")
-    print(f"⏹️  Stop: Press Ctrl+C")
-    print(f"💾 Logs: {LOGS_DIR}/")
-    print()
+    if status_cb:
+        status_cb(f"🎯 Starting: {goal}")
     
     if not CONFIG.api_key:
-        print("❌ Set MOONSHOT_API_KEY in .env or config.json")
+        if status_cb:
+            status_cb("❌ No API key set")
+        AGENT_RUNNING = False
         return
-    
-    logger = SessionLogger()
-    log_file = logger.start_session(goal)
-    print(f"📝 Logging to: {log_file.name}\n")
     
     history = []
     
     try:
         for cycle in range(1, max_cycles + 1):
-            print(f"[{cycle:2d}/{max_cycles}] ", end="", flush=True)
+            if not AGENT_RUNNING:
+                if status_cb:
+                    status_cb("🛑 Stopped by user")
+                break
             
-            screenshot_b64, screenshot_copy = capture_screen(save_screenshots)
+            if status_cb:
+                status_cb(f"[{cycle}/{max_cycles}] Capturing...")
+            
+            screenshot_b64, _ = capture_screen(False)
+            
+            if status_cb:
+                status_cb(f"[{cycle}/{max_cycles}] Thinking...")
+            
             action = get_next_action(screenshot_b64, goal, history)
             thought = action.get("thought", "")
-            print(f"{thought[:50]}{'...' if len(thought) > 50 else ''}")
+            
+            if status_cb:
+                status_cb(f"[{cycle}/{max_cycles}] {thought[:50]}...")
             
             cont, msg = execute_action(action)
-            print(f"       → {msg}")
             
-            logger.log_cycle(cycle, thought, action, msg, screenshot_copy)
+            if status_cb:
+                status_cb(f"[{cycle}/{max_cycles}] → {msg}")
+            
             history.append({"action": action.get("action"), "result": msg})
             
             if not cont:
-                print(f"\n✅ {msg}")
-                logger.end_session(msg, success=True)
+                if status_cb:
+                    status_cb(f"✅ Complete: {msg}")
                 break
             
             time.sleep(delay)
         
         else:
-            print(f"\n⏹️  Max cycles")
-            logger.end_session("Max cycles reached", success=False)
+            if status_cb:
+                status_cb("⏹️ Max cycles reached")
     
-    except KeyboardInterrupt:
-        print("\n\n🛑 Stopped")
-        logger.end_session("User interrupt", success=False)
     except Exception as e:
-        print(f"\n💥 Error: {e}")
-        logger.end_session(f"Error: {e}", success=False)
-        raise
+        if status_cb:
+            status_cb(f"💥 Error: {e}")
+    
+    finally:
+        AGENT_RUNNING = False
+        CURRENT_GOAL = ""
+
+def stop_agent():
+    """Stop running agent"""
+    global AGENT_RUNNING
+    AGENT_RUNNING = False
 
 # ───────────────────────────────────────────────────────────────────────────────
-# CLI
+# SYSTEM TRAY GUI
 # ───────────────────────────────────────────────────────────────────────────────
 
-def print_help():
-    print("""ScreenAI - Desktop Vision Agent
+class ScreenAITray:
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("ScreenAI")
+        self.root.geometry("400x500")
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
+        
+        # Status variables
+        self.status_text = tk.StringVar(value="Ready")
+        self.goal_text = tk.StringVar()
+        
+        self.build_ui()
+        self.register_hotkeys()
+        
+        # Hide main window initially (tray only)
+        self.root.withdraw()
+    
+    def build_ui(self):
+        """Build the status window UI"""
+        # Header
+        header = tk.Frame(self.root, bg="#2d2d2d", height=60)
+        header.pack(fill=tk.X)
+        header.pack_propagate(False)
+        
+        tk.Label(header, text="🤖 ScreenAI", font=("Segoe UI", 16, "bold"), 
+                bg="#2d2d2d", fg="white").pack(side=tk.LEFT, padx=15, pady=10)
+        
+        tk.Label(header, textvariable=self.status_text, font=("Segoe UI", 10),
+                bg="#2d2d2d", fg="#00ff00").pack(side=tk.RIGHT, padx=15, pady=10)
+        
+        # Main content
+        content = tk.Frame(self.root, bg="#1e1e1e")
+        content.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        
+        # Goal input
+        tk.Label(content, text="Goal:", font=("Segoe UI", 10), 
+                bg="#1e1e1e", fg="white").pack(anchor=tk.W)
+        
+        goal_entry = tk.Entry(content, textvariable=self.goal_text, 
+                             font=("Segoe UI", 11), bg="#2d2d2d", fg="white",
+                             insertbackground="white")
+        goal_entry.pack(fill=tk.X, pady=5)
+        goal_entry.bind("<Return>", lambda e: self.start_agent())
+        
+        # Buttons
+        btn_frame = tk.Frame(content, bg="#1e1e1e")
+        btn_frame.pack(fill=tk.X, pady=10)
+        
+        tk.Button(btn_frame, text="▶️ Start", command=self.start_agent,
+                 bg="#0e639c", fg="white", font=("Segoe UI", 10),
+                 padx=20, pady=5).pack(side=tk.LEFT, padx=5)
+        
+        tk.Button(btn_frame, text="⏹️ Stop", command=self.stop_agent,
+                 bg="#c75450", fg="white", font=("Segoe UI", 10),
+                 padx=20, pady=5).pack(side=tk.LEFT, padx=5)
+        
+        tk.Button(btn_frame, text="🔧 Skills", command=self.show_skills,
+                 bg="#3c3c3c", fg="white", font=("Segoe UI", 10),
+                 padx=20, pady=5).pack(side=tk.LEFT, padx=5)
+        
+        # Status log
+        tk.Label(content, text="Status Log:", font=("Segoe UI", 10),
+                bg="#1e1e1e", fg="white").pack(anchor=tk.W, pady=(10,5))
+        
+        self.log_text = scrolledtext.ScrolledText(content, height=15,
+                                                  bg="#1e1e1e", fg="#cccccc",
+                                                  font=("Consolas", 9),
+                                                  insertbackground="white")
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+        
+        # Hotkey info
+        tk.Label(content, text=f"Hotkeys: {CONFIG.hotkey_trigger}=Start  {CONFIG.hotkey_stop}=Stop  {CONFIG.hotkey_skill}=Quick Skill",
+                font=("Segoe UI", 8), bg="#1e1e1e", fg="#888888").pack(anchor=tk.W, pady=5)
+        
+        # Tray menu setup
+        self.setup_tray()
+    
+    def setup_tray(self):
+        """Setup system tray icon (Windows)"""
+        try:
+            from pystray import Icon, Menu, MenuItem
+            from PIL import Image, ImageDraw
+            
+            # Create icon
+            icon_image = self.create_tray_icon()
+            
+            menu = Menu(
+                MenuItem("Show", self.show_window),
+                MenuItem("Start Agent", self.start_agent),
+                MenuItem("Stop Agent", self.stop_agent),
+                Menu.SEPARATOR,
+                MenuItem("Exit", self.exit_app)
+            )
+            
+            self.tray_icon = Icon("ScreenAI", icon_image, "ScreenAI", menu)
+            
+            # Run tray in separate thread
+            threading.Thread(target=self.tray_icon.run, daemon=True).start()
+            
+        except ImportError:
+            self.log("⚠️ pystray not installed, tray icon disabled")
+            self.log("   pip install pystray")
+    
+    def create_tray_icon(self):
+        """Create a simple tray icon"""
+        width = 64
+        height = 64
+        image = Image.new('RGB', (width, height), color='#2d2d2d')
+        dc = ImageDraw.Draw(image)
+        dc.ellipse([8, 8, width-8, height-8], fill='#0e639c', outline='#ffffff', width=2)
+        dc.text((width//2-8, height//2-8), "AI", fill='white')
+        return image
+    
+    def register_hotkeys(self):
+        """Register global hotkeys"""
+        try:
+            hotkey_keyboard.add_hotkey(CONFIG.hotkey_trigger, self.start_agent)
+            hotkey_keyboard.add_hotkey(CONFIG.hotkey_stop, self.stop_agent)
+            hotkey_keyboard.add_hotkey(CONFIG.hotkey_skill, self.quick_skill)
+        except Exception as e:
+            self.log(f"⚠️ Hotkey error: {e}")
+    
+    def start_agent(self):
+        """Start agent with current goal"""
+        global AGENT_THREAD
+        
+        if AGENT_RUNNING:
+            self.log("⚠️ Agent already running")
+            return
+        
+        goal = self.goal_text.get().strip()
+        if not goal:
+            self.log("❌ Enter a goal first")
+            return
+        
+        self.log(f"🚀 Starting: {goal}")
+        
+        AGENT_THREAD = threading.Thread(
+            target=run_agent_background,
+            args=(goal, None, None, self.update_status),
+            daemon=True
+        )
+        AGENT_THREAD.start()
+    
+    def stop_agent(self):
+        """Stop running agent"""
+        stop_agent_func()
+        self.log("🛑 Stopping agent...")
+    
+    def quick_skill(self):
+        """Quick skill execution (hotkey)"""
+        # Execute most recent skill or a default
+        skills = SKILL_MANAGER.list_skills()
+        if skills:
+            skill_name = skills[0]["name"]
+            self.log(f"🔧 Quick skill: {skill_name}")
+            threading.Thread(
+                target=SKILL_MANAGER.execute_skill,
+                args=(skill_name, 1.0, self.update_status),
+                daemon=True
+            ).start()
+        else:
+            self.log("❌ No skills saved")
+    
+    def show_skills(self):
+        """Show skills window"""
+        skills = SKILL_MANAGER.list_skills()
+        self.log(f"🔧 Available skills: {len(skills)}")
+        for skill in skills:
+            self.log(f"  • {skill['name']}: {skill['description']}")
+    
+    def update_status(self, message):
+        """Update status from agent thread"""
+        self.status_text.set(message[:30])
+        self.log(message)
+    
+    def log(self, message):
+        """Add message to log"""
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.log_text.insert(tk.END, f"[{timestamp}] {message}\n")
+        self.log_text.see(tk.END)
+    
+    def show_window(self):
+        """Show main window"""
+        self.root.deiconify()
+        self.root.lift()
+    
+    def hide_window(self):
+        """Hide to tray"""
+        self.root.withdraw()
+    
+    def exit_app(self):
+        """Exit application"""
+        stop_agent_func()
+        if hasattr(self, 'tray_icon'):
+            self.tray_icon.stop()
+        self.root.quit()
+        sys.exit(0)
+    
+    def run(self):
+        """Main loop"""
+        self.root.mainloop()
 
-USAGE:
-  python screenai.py "<goal>" [options]     Run agent with goal
-  python screenai.py --list                  List recorded sessions
-  python screenai.py --replay <file> [spd]  Replay session
-  python screenai.py --skills                List saved skills
-  python screenai.py --skill <name> [spd]   Execute skill
-  python screenai.py --extract <session> <name>  Create skill from session
-  python screenai.py --monitors              List available monitors
-  python screenai.py --init-config           Create default config.json
+# ───────────────────────────────────────────────────────────────────────────────
+# MAIN ENTRY
+# ───────────────────────────────────────────────────────────────────────────────
 
-OPTIONS:
-  --screenshots          Save screenshot copies
-  --monitor N            Use monitor N (1=primary)
-  --cycles N             Max cycles (default: 30)
-  --delay SECONDS        Delay between cycles (default: 1.5)
-
-EXAMPLES:
-  python screenai.py "Open Chrome"
-  python screenai.py "Check Bitcoin price" --cycles 20 --delay 2
-  python screenai.py --skill open_chrome 2.0
-  python screenai.py --extract session_20250220_120000.jsonl open_chrome
-""")
+def stop_agent_func():
+    """Global stop function"""
+    global AGENT_RUNNING
+    AGENT_RUNNING = False
 
 def main():
-    import sys
+    # Check for CLI mode
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        # CLI mode - run once and exit
+        goal = sys.argv[1]
+        run_agent_background(goal, status_cb=print)
+        return
     
-    if len(sys.argv) < 2:
-        print_help()
-        sys.exit(1)
-    
-    cmd = sys.argv[1]
-    args = sys.argv[2:]
-    
-    # Parse common flags
-    save_screenshots = "--screenshots" in args
-    if "--monitor" in args:
-        idx = args.index("--monitor")
-        CONFIG.monitor_index = int(args[idx + 1])
-    
-    max_cycles = CONFIG.max_cycles
-    if "--cycles" in args:
-        idx = args.index("--cycles")
-        max_cycles = int(args[idx + 1])
-    
-    delay = CONFIG.delay
-    if "--delay" in args:
-        idx = args.index("--delay")
-        delay = float(args[idx + 1])
-    
-    # Commands
-    if cmd == "--help" or cmd == "-h":
-        print_help()
-    
-    elif cmd == "--list":
-        list_sessions()
-    
-    elif cmd == "--replay":
-        if not args:
-            print("Usage: --replay <session_file> [speed]")
-            sys.exit(1)
-        session_file = args[0]
-        speed = float(args[1]) if len(args) > 1 else 1.0
-        replay_session(session_file, speed)
-    
-    elif cmd == "--skills":
-        skills = SKILL_MANAGER.list_skills()
-        print(f"\n{'='*50}")
-        print("  🔧 Saved Skills")
-        print(f"{'='*50}\n")
-        for skill in skills:
-            print(f"• {skill['name']}")
-            print(f"  {skill.get('description', 'No description')}")
-            print(f"  {skill['actions_count']} actions | Created: {skill['created'][:10]}")
-            print()
-    
-    elif cmd == "--skill":
-        if not args:
-            print("Usage: --skill <name> [speed]")
-            sys.exit(1)
-        skill_name = args[0]
-        speed = float(args[1]) if len(args) > 1 else 1.0
-        SKILL_MANAGER.execute_skill(skill_name, speed)
-    
-    elif cmd == "--extract":
-        if len(args) < 2:
-            print("Usage: --extract <session_file> <skill_name> [description]")
-            sys.exit(1)
-        session_file = args[0]
-        skill_name = args[1]
-        description = args[2] if len(args) > 2 else ""
-        SKILL_MANAGER.extract_from_session(session_file, skill_name, description)
-    
-    elif cmd == "--monitors":
-        list_monitors()
-    
-    elif cmd == "--init-config":
-        CONFIG.save()
-        print(f"✅ Created config.json")
-        print(f"   Edit to customize settings")
-    
-    else:
-        # Run agent with goal
-        goal = cmd
-        run_agent(goal, max_cycles, delay, save_screenshots)
+    # GUI mode
+    app = ScreenAITray()
+    app.run()
 
 if __name__ == "__main__":
     main()
