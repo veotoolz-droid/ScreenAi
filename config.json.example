@@ -1,0 +1,17 @@
+{
+  "api_key": "",
+  "base_url": "https://api.moonshot.cn/v1",
+  "model": "kimi-k2-5",
+  "max_cycles": 30,
+  "delay": 1.5,
+  "temperature": 0.1,
+  "max_tokens": 800,
+  "failsafe": true,
+  "pause": 0.05,
+  "monitor_index": 1,
+  "save_screenshots": false,
+  "temp_dir": "temp",
+  "logs_dir": "logs",
+  "skills_dir": "skills",
+  "config_file": "config.json"
+}

@@ -5,52 +5,74 @@ Desktop AI agent that drives your computer by looking at screenshots and control
 ## Quick Start
 
 ```bash
-# 1. Install dependencies
+# 1. Install
 pip install -r requirements.txt
 
-# 2. Set your API key
+# 2. Set API key (choose one)
 echo "MOONSHOT_API_KEY=sk-your-key" > .env
+# OR edit config.json
 
 # 3. Run
 python screenai.py "Open Notepad and type hello"
 ```
 
-## How It Works
+## Features
 
-```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│  Capture    │────▶│    Kimi     │────▶│   Execute   │
-│  Screen     │     │   Vision    │     │   Action    │
-└─────────────┘     └─────────────┘     └─────────────┘
-       ▲                                      │
-       └──────────────────────────────────────┘
-```
-
-1. **Capture** → Full screenshot saved to `temp/current.png` (overwrites each cycle)
-2. **Think** → Kimi analyzes image + goal, returns JSON action with coordinates
-3. **Act** → PyAutoGUI executes click/type/scroll/hotkey
-4. **Loop** → Repeat until goal achieved or `stop: true`
+- **Vision-only**: Kimi analyzes screenshots, no OCR needed
+- **Session logging**: JSONL logs of every action
+- **Skill system**: Save and replay action sequences
+- **Multi-monitor**: Control any connected display
+- **Configurable**: JSON config for all settings
 
 ## Usage
 
+### Run Agent
 ```bash
-python screenai.py "<goal>" [max_cycles] [delay_seconds]
+python screenai.py "<goal>" [options]
+
+# Options
+--monitor N       Use monitor N (1=primary)
+--cycles N        Max iterations (default: 30)
+--delay SECONDS   Delay between cycles (default: 1.5)
+--screenshots     Save screenshot copies
 
 # Examples
-python screenai.py "Open Chrome and go to YouTube"
-python screenai.py "Check Bitcoin price on TradingView" 20 2
-python screenai.py "Open Calculator, calculate 25*17" 15 1
+python screenai.py "Open Chrome"
+python screenai.py "Check Bitcoin price" --cycles 20 --delay 2
+python screenai.py "Open Calculator" --monitor 2
+```
+
+### Session Management
+```bash
+python screenai.py --list                    # List recorded sessions
+python screenai.py --replay <file> [speed]   # Replay session
+```
+
+### Skills (Save & Replay)
+```bash
+python screenai.py --skills                           # List skills
+python screenai.py --skill <name> [speed]             # Execute skill
+python screenai.py --extract <session> <name> [desc]  # Create skill from session
+```
+
+### Configuration
+```bash
+python screenai.py --init-config    # Create config.json
+python screenai.py --monitors       # List available monitors
 ```
 
 ## Project Structure
 
 ```
 ScreenAI/
-├── screenai.py      # Main agent
-├── requirements.txt # Dependencies
-├── .env.example     # API key template
-├── .gitignore       # Ignore temp/, .env
-├── temp/            # Screenshots (auto-created, gitignored)
+├── screenai.py           # Main agent
+├── requirements.txt      # Dependencies
+├── config.json.example   # Config template
+├── .env.example          # API key template
+├── .gitignore
+├── temp/                 # Current screenshot (gitignored)
+├── logs/                 # Session logs (gitignored)
+├── skills/               # Saved skills (gitignored)
 └── README.md
 ```
 
@@ -60,7 +82,7 @@ Kimi returns JSON actions:
 
 ```json
 {
-    "thought": "I see the desktop with Chrome icon in taskbar",
+    "thought": "I see the desktop with Chrome icon",
     "action": "click",
     "x": 450,
     "y": 1050,
@@ -68,27 +90,42 @@ Kimi returns JSON actions:
 }
 ```
 
-**Available actions:**
-- `click`, `double_click`, `right_click` — Mouse clicks at x,y
-- `move` — Move mouse without clicking
-- `drag` — Click and drag to x,y
-- `scroll` — Scroll wheel (positive=up, negative=down)
-- `type` — Type text
-- `hotkey` — Key combinations like `["ctrl", "c"]`
-- `press` — Single key press
-- `stop` — End session
+**Actions:** `click`, `double_click`, `right_click`, `move`, `drag`, `scroll`, `type`, `hotkey`, `press`, `stop`
 
 ## Safety
 
-- **FAILSAFE**: Move mouse to any screen corner → immediate abort
+- **FAILSAFE**: Move mouse to any corner → immediate abort
 - **Ctrl+C**: Graceful stop
-- **Single screenshot**: Overwrites each cycle, no storage growth
-- **Rate limiting**: Built-in delays between actions
+- **Single screenshot**: Overwrites each cycle
+- **Screen size check**: Skills warn if resolution mismatch
+
+## Multi-Monitor
+
+```bash
+# List monitors
+python screenai.py --monitors
+
+# Use secondary monitor
+python screenai.py "Open Chrome" --monitor 2
+```
+
+## Skills Example
+
+```bash
+# 1. Run a task
+python screenai.py "Open Chrome, go to YouTube"
+
+# 2. Extract as skill
+python screenai.py --extract session_20250220_120000.jsonl open_youtube "Opens Chrome and navigates to YouTube"
+
+# 3. Execute skill anytime (no AI calls, faster)
+python screenai.py --skill open_youtube 2.0
+```
 
 ## Requirements
 
 - Python 3.8+
-- Windows 10/11 (PyAutoGUI)
+- Windows 10/11
 - Moonshot API key
 
 ## License

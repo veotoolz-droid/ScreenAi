@@ -21,8 +21,12 @@ venv/
 # ScreenAI temp files
 temp/
 logs/
+skills/
 *.png
 !assets/*.png
+
+# Config (user-specific)
+config.json
 
 # OS
 .DS_Store

@@ -1,6 +1,5 @@
 # ScreenAI - Desktop Vision Agent
-# Phase 2: Session Logging & Replay
-# Added: JSONL session logs, replay mode, session listing
+# Phase 3: Skills System + Config File + Multi-Monitor Support
 
 import os
 import json
@@ -8,6 +7,8 @@ import base64
 import time
 from pathlib import Path
 from datetime import datetime
+from typing import Dict, List, Optional, Tuple, Any
+from dataclasses import dataclass, asdict
 
 import mss
 from PIL import Image
@@ -18,54 +19,256 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # ───────────────────────────────────────────────────────────────────────────────
-# CONFIGURATION
+# CONFIGURATION SYSTEM
 # ───────────────────────────────────────────────────────────────────────────────
 
-TEMP_DIR = Path("temp")
-LOGS_DIR = Path("logs")
+@dataclass
+class Config:
+    """ScreenAI configuration with defaults"""
+    # API
+    api_key: str = os.getenv("MOONSHOT_API_KEY", "")
+    base_url: str = "https://api.moonshot.cn/v1"
+    model: str = "kimi-k2-5"
+    
+    # Behavior
+    max_cycles: int = 30
+    delay: float = 1.5
+    temperature: float = 0.1
+    max_tokens: int = 800
+    
+    # Safety
+    failsafe: bool = True
+    pause: float = 0.05
+    
+    # Display
+    monitor_index: int = 1  # 1 = primary, 2+ = additional monitors
+    save_screenshots: bool = False
+    
+    # Paths
+    temp_dir: str = "temp"
+    logs_dir: str = "logs"
+    skills_dir: str = "skills"
+    config_file: str = "config.json"
+    
+    @classmethod
+    def load(cls, path: str = "config.json"):
+        """Load config from JSON file, merge with defaults"""
+        config = cls()
+        if os.path.exists(path):
+            with open(path, 'r') as f:
+                data = json.load(f)
+                # Only update fields that exist in dataclass
+                for key, value in data.items():
+                    if hasattr(config, key):
+                        setattr(config, key, value)
+        return config
+    
+    def save(self, path: str = None):
+        """Save config to JSON file"""
+        if path is None:
+            path = self.config_file
+        with open(path, 'w') as f:
+            json.dump(asdict(self), f, indent=2)
+    
+    def ensure_dirs(self):
+        """Create necessary directories"""
+        for d in [self.temp_dir, self.logs_dir, self.skills_dir]:
+            Path(d).mkdir(exist_ok=True)
+
+# Global config instance
+CONFIG = Config.load()
+CONFIG.ensure_dirs()
+
+# Apply PyAutoGUI settings
+pyautogui.FAILSAFE = CONFIG.failsafe
+pyautogui.PAUSE = CONFIG.pause
+
+# Paths
+TEMP_DIR = Path(CONFIG.temp_dir)
+LOGS_DIR = Path(CONFIG.logs_dir)
+SKILLS_DIR = Path(CONFIG.skills_dir)
 SCREENSHOT_PATH = TEMP_DIR / "current.png"
-API_KEY = os.getenv("MOONSHOT_API_KEY")
-BASE_URL = "https://api.moonshot.cn/v1"
-MODEL = "kimi-k2-5"
-
-TEMP_DIR.mkdir(exist_ok=True)
-LOGS_DIR.mkdir(exist_ok=True)
-
-pyautogui.FAILSAFE = True
-pyautogui.PAUSE = 0.05
 
 # ───────────────────────────────────────────────────────────────────────────────
-# SESSION LOGGER
+# SKILLS SYSTEM
+# ───────────────────────────────────────────────────────────────────────────────
+
+class SkillManager:
+    """Save and replay successful action sequences without AI calls"""
+    
+    def __init__(self):
+        self.skills_dir = SKILLS_DIR
+        self.skills_dir.mkdir(exist_ok=True)
+    
+    def save_skill(self, name: str, actions: List[Dict], description: str = ""):
+        """Save an action sequence as a reusable skill"""
+        skill_file = self.skills_dir / f"{name}.json"
+        skill_data = {
+            "name": name,
+            "description": description,
+            "created": datetime.now().isoformat(),
+            "screen_size": pyautogui.size(),
+            "actions": actions
+        }
+        with open(skill_file, 'w') as f:
+            json.dump(skill_data, f, indent=2)
+        return skill_file
+    
+    def load_skill(self, name: str) -> Optional[Dict]:
+        """Load a skill by name"""
+        skill_file = self.skills_dir / f"{name}.json"
+        if not skill_file.exists():
+            return None
+        with open(skill_file, 'r') as f:
+            return json.load(f)
+    
+    def list_skills(self) -> List[Dict]:
+        """List all available skills"""
+        skills = []
+        for skill_file in sorted(self.skills_dir.glob("*.json")):
+            with open(skill_file, 'r') as f:
+                data = json.load(f)
+                skills.append({
+                    "name": data.get("name"),
+                    "description": data.get("description", ""),
+                    "created": data.get("created"),
+                    "actions_count": len(data.get("actions", []))
+                })
+        return skills
+    
+    def execute_skill(self, name: str, speed: float = 1.0):
+        """Execute a saved skill"""
+        skill = self.load_skill(name)
+        if not skill:
+            print(f"❌ Skill not found: {name}")
+            return False
+        
+        print(f"\n🔧 Executing skill: {name}")
+        print(f"   Description: {skill.get('description', 'N/A')}")
+        print(f"   Actions: {len(skill.get('actions', []))}")
+        
+        # Check screen size compatibility
+        saved_size = skill.get("screen_size")
+        current_size = pyautogui.size()
+        if saved_size and saved_size != list(current_size):
+            print(f"   ⚠️  Screen size mismatch! Saved: {saved_size}, Current: {current_size}")
+            print(f"   Coordinates may be incorrect.")
+        
+        actions = skill.get("actions", [])
+        for i, action_data in enumerate(actions, 1):
+            action = action_data.get("action", {})
+            print(f"   [{i}/{len(actions)}] {action.get('action')}...", end=" ")
+            
+            cont, msg = execute_action(action)
+            print(msg)
+            
+            time.sleep(0.5 / speed)
+        
+        print(f"✅ Skill '{name}' completed")
+        return True
+    
+    def extract_from_session(self, session_file: str, name: str, description: str = ""):
+        """Extract actions from a logged session and save as skill"""
+        session_path = LOGS_DIR / session_file if not os.path.exists(session_file) else Path(session_file)
+        
+        if not session_path.exists():
+            print(f"❌ Session not found: {session_file}")
+            return None
+        
+        actions = []
+        with open(session_path, 'r') as f:
+            for line in f:
+                data = json.loads(line)
+                if data.get("type") == "cycle":
+                    actions.append({
+                        "action": data.get("action", {}),
+                        "result": data.get("result", "")
+                    })
+        
+        skill_file = self.save_skill(name, actions, description)
+        print(f"✅ Extracted {len(actions)} actions to skill: {skill_file}")
+        return skill_file
+
+# Global skill manager
+SKILL_MANAGER = SkillManager()
+
+# ───────────────────────────────────────────────────────────────────────────────
+# MULTI-MONITOR SUPPORT
+# ───────────────────────────────────────────────────────────────────────────────
+
+def list_monitors():
+    """List all available monitors"""
+    with mss.mss() as sct:
+        print(f"\n{'='*50}")
+        print("  🖥️  Available Monitors")
+        print(f"{'='*50}\n")
+        
+        for i, monitor in enumerate(sct.monitors):
+            if i == 0:
+                print(f"{i}. All Monitors (combined)")
+            else:
+                print(f"{i}. Monitor {i}: {monitor['width']}x{monitor['height']} at ({monitor['left']}, {monitor['top']})")
+        
+        print(f"\nCurrent config: monitor_index = {CONFIG.monitor_index}")
+        return sct.monitors
+
+def capture_screen(save_copy=False, monitor_index=None):
+    """
+    Capture screen from specified monitor.
+    monitor_index: None = use config, 1 = primary, 2+ = additional
+    """
+    if monitor_index is None:
+        monitor_index = CONFIG.monitor_index
+    
+    with mss.mss() as sct:
+        # Validate monitor index
+        if monitor_index >= len(sct.monitors):
+            print(f"⚠️  Monitor {monitor_index} not found, using primary (1)")
+            monitor_index = 1
+        
+        monitor = sct.monitors[monitor_index]
+        sct_img = sct.grab(monitor)
+        
+        img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
+        img.save(SCREENSHOT_PATH)
+    
+    # Optional screenshot copy
+    screenshot_copy = None
+    if save_copy or CONFIG.save_screenshots:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        screenshot_copy = LOGS_DIR / f"screen_{timestamp}_cycle.png"
+        img.save(screenshot_copy)
+    
+    with open(SCREENSHOT_PATH, "rb") as f:
+        return base64.b64encode(f.read()).decode('utf-8'), screenshot_copy
+
+# ───────────────────────────────────────────────────────────────────────────────
+# SESSION LOGGER (from Phase 2)
 # ───────────────────────────────────────────────────────────────────────────────
 
 class SessionLogger:
-    """Logs each session to JSONL for replay and analysis"""
-    
     def __init__(self):
         self.session_file = None
         self.session_start = None
         self.cycle_count = 0
     
     def start_session(self, goal):
-        """Start a new session log"""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.session_file = LOGS_DIR / f"session_{timestamp}.jsonl"
         self.session_start = time.time()
         self.cycle_count = 0
         
-        # Write session header
         self._write({
             "type": "session_start",
             "timestamp": timestamp,
             "goal": goal,
-            "model": MODEL,
-            "screen_size": pyautogui.size()
+            "model": CONFIG.model,
+            "screen_size": pyautogui.size(),
+            "monitor": CONFIG.monitor_index
         })
-        
         return self.session_file
     
     def log_cycle(self, cycle_num, thought, action, result, screenshot_path=None):
-        """Log a single cycle"""
         self.cycle_count = cycle_num
         self._write({
             "type": "cycle",
@@ -77,16 +280,7 @@ class SessionLogger:
             "screenshot": str(screenshot_path) if screenshot_path else None
         })
     
-    def log_event(self, event_type, data):
-        """Log custom event (error, pause, etc)"""
-        self._write({
-            "type": event_type,
-            "timestamp": datetime.now().isoformat(),
-            "data": data
-        })
-    
     def end_session(self, reason, success=True):
-        """End session log"""
         duration = time.time() - self.session_start if self.session_start else 0
         self._write({
             "type": "session_end",
@@ -98,35 +292,8 @@ class SessionLogger:
         })
     
     def _write(self, data):
-        """Append line to JSONL file"""
         with open(self.session_file, 'a', encoding='utf-8') as f:
             f.write(json.dumps(data, ensure_ascii=False) + '\n')
-
-# ───────────────────────────────────────────────────────────────────────────────
-# SCREEN CAPTURE
-# ───────────────────────────────────────────────────────────────────────────────
-
-def capture_screen(save_copy=False):
-    """
-    Capture full screen and save to fixed path.
-    Returns base64 encoded image for API.
-    """
-    with mss.mss() as sct:
-        monitor = sct.monitors[1]
-        sct_img = sct.grab(monitor)
-        
-        img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-        img.save(SCREENSHOT_PATH)
-    
-    # Optional: Save copy to logs for replay
-    screenshot_copy = None
-    if save_copy:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        screenshot_copy = LOGS_DIR / f"screen_{timestamp}_cycle.png"
-        img.save(screenshot_copy)
-    
-    with open(SCREENSHOT_PATH, "rb") as f:
-        return base64.b64encode(f.read()).decode('utf-8'), screenshot_copy
 
 # ───────────────────────────────────────────────────────────────────────────────
 # VISION BRAIN
@@ -134,12 +301,21 @@ def capture_screen(save_copy=False):
 
 def get_next_action(screenshot_b64, goal, history=None):
     """Send screenshot to Kimi and get next action."""
-    client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
-    screen_w, screen_h = pyautogui.size()
+    client = OpenAI(api_key=CONFIG.api_key, base_url=CONFIG.base_url)
+    
+    # Get monitor dimensions for context
+    with mss.mss() as sct:
+        monitor = sct.monitors[CONFIG.monitor_index]
+        screen_w = monitor["width"]
+        screen_h = monitor["height"]
+        offset_x = monitor["left"]
+        offset_y = monitor["top"]
     
     system_prompt = f'''You are ScreenAI, a desktop automation agent.
 
-SCREEN: {screen_w}x{screen_h} pixels. Top-left is (0,0).
+MONITOR: {screen_w}x{screen_h} pixels
+OFFSET: ({offset_x}, {offset_y}) from primary
+COORDINATES: Relative to current monitor, top-left is (0,0)
 
 RESPONSE FORMAT (JSON):
 {{
@@ -161,7 +337,7 @@ RESPONSE FORMAT (JSON):
     
     try:
         response = client.chat.completions.create(
-            model=MODEL,
+            model=CONFIG.model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": [
@@ -169,8 +345,8 @@ RESPONSE FORMAT (JSON):
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"}}
                 ]}
             ],
-            temperature=0.1,
-            max_tokens=800
+            temperature=CONFIG.temperature,
+            max_tokens=CONFIG.max_tokens
         )
         
         content = response.choices[0].message.content
@@ -199,24 +375,59 @@ def execute_action(action):
     x, y = action.get("x"), action.get("y")
     
     try:
+        # Adjust coordinates for multi-monitor offset
+        with mss.mss() as sct:
+            monitor = sct.monitors[CONFIG.monitor_index]
+            offset_x = monitor["left"]
+            offset_y = monitor["top"]
+        
         if x is not None and y is not None:
-            pyautogui.moveTo(x, y, duration=action.get("duration", 0.3))
+            # Convert relative coords to absolute for PyAutoGUI
+            abs_x = offset_x + x
+            abs_y = offset_y + y
+            pyautogui.moveTo(abs_x, abs_y, duration=action.get("duration", 0.3))
         
-        actions = {
-            "click": lambda: (pyautogui.click(button=action.get("button", "left")), f"Click ({x},{y})"),
-            "double_click": lambda: (pyautogui.doubleClick(), f"Double ({x},{y})"),
-            "right_click": lambda: (pyautogui.rightClick(), f"Right ({x},{y})"),
-            "move": lambda: (None, f"Move ({x},{y})"),
-            "drag": lambda: (pyautogui.mouseDown() or pyautogui.moveTo(x, y, duration=action.get("duration", 0.5)) or pyautogui.mouseUp(), f"Drag ({x},{y})"),
-            "scroll": lambda: (pyautogui.scroll(action.get("amount", 0)), f"Scroll {action.get('amount')}"),
-            "type": lambda: (pyautogui.typewrite(action.get("text", ""), interval=0.01), f"Type: {action.get('text', '')[:20]}..."),
-            "hotkey": lambda: (pyautogui.hotkey(*action.get("keys", [])), f"Hotkey: {'+'.join(action.get('keys', []))}"),
-            "press": lambda: (pyautogui.press(action.get("key", "")), f"Press {action.get('key')}"),
-        }
+        if act == "click":
+            pyautogui.click(button=action.get("button", "left"))
+            return True, f"Click ({x},{y})"
         
-        if act in actions:
-            actions[act]()
-            return True, actions[act]()[-1] if isinstance(actions[act](), tuple) else f"{act} done"
+        elif act == "double_click":
+            pyautogui.doubleClick()
+            return True, f"Double ({x},{y})"
+        
+        elif act == "right_click":
+            pyautogui.rightClick()
+            return True, f"Right ({x},{y})"
+        
+        elif act == "move":
+            return True, f"Move ({x},{y})"
+        
+        elif act == "drag":
+            pyautogui.mouseDown()
+            abs_x = offset_x + x if x is not None else None
+            abs_y = offset_y + y if y is not None else None
+            pyautogui.moveTo(abs_x, abs_y, duration=action.get("duration", 0.5))
+            pyautogui.mouseUp()
+            return True, f"Drag ({x},{y})"
+        
+        elif act == "scroll":
+            pyautogui.scroll(action.get("amount", 0))
+            return True, f"Scroll {action.get('amount')}"
+        
+        elif act == "type":
+            text = action.get("text", "")
+            pyautogui.typewrite(text, interval=0.01)
+            return True, f"Type: {text[:20]}{'...' if len(text) > 20 else ''}"
+        
+        elif act == "hotkey":
+            keys = action.get("keys", [])
+            pyautogui.hotkey(*keys)
+            return True, f"Hotkey: {'+'.join(keys)}"
+        
+        elif act == "press":
+            key = action.get("key", "")
+            pyautogui.press(key)
+            return True, f"Press {key}"
         
         return True, f"Unknown: {act}"
         
@@ -224,11 +435,10 @@ def execute_action(action):
         return True, f"Error: {str(e)}"
 
 # ───────────────────────────────────────────────────────────────────────────────
-# REPLAY MODE
+# SESSION REPLAY (from Phase 2)
 # ───────────────────────────────────────────────────────────────────────────────
 
 def list_sessions():
-    """List all recorded sessions"""
     sessions = sorted(LOGS_DIR.glob("session_*.jsonl"), reverse=True)
     
     if not sessions:
@@ -240,7 +450,6 @@ def list_sessions():
     print(f"{'='*60}\n")
     
     for i, session_file in enumerate(sessions[:10], 1):
-        # Read first and last line for summary
         with open(session_file, 'r') as f:
             lines = f.readlines()
             if not lines:
@@ -255,13 +464,13 @@ def list_sessions():
             print(f"{i}. {session_file.name}")
             print(f"   Goal: {goal}...")
             print(f"   Cycles: {cycles}")
+            print(f"   Monitor: {start.get('monitor', 1)}")
             if end and end.get('type') == 'session_end':
                 print(f"   Duration: {end.get('duration_seconds', '?')}s")
                 print(f"   Result: {'✅' if end.get('success') else '❌'} {end.get('reason', '')}")
             print()
 
 def replay_session(session_file, speed=1.0):
-    """Replay a session's actions (without AI calls)"""
     print(f"\n{'='*60}")
     print(f"  ▶️  Replaying: {session_file}")
     print(f"{'='*60}\n")
@@ -277,7 +486,6 @@ def replay_session(session_file, speed=1.0):
                 print(f"Cycle {data.get('cycle')}: {thought[:50]}...")
                 print(f"  Action: {action.get('action')} → {data.get('result')}")
                 
-                # Execute the action
                 execute_action(action)
                 time.sleep(1.0 / speed)
                 print()
@@ -289,12 +497,19 @@ def replay_session(session_file, speed=1.0):
 # MAIN AGENT LOOP
 # ───────────────────────────────────────────────────────────────────────────────
 
-def run_agent(goal, max_cycles=30, delay=1.5, save_screenshots=False):
-    """Main agent loop with logging"""
+def run_agent(goal, max_cycles=None, delay=None, save_screenshots=None):
+    """Main agent loop with config support"""
+    
+    # Use config defaults if not specified
+    max_cycles = max_cycles or CONFIG.max_cycles
+    delay = delay or CONFIG.delay
+    if save_screenshots is None:
+        save_screenshots = CONFIG.save_screenshots
     
     print(f"\n{'='*55}")
     print("  🤖 ScreenAI - Desktop Vision Agent")
-    print(f"  Model: {MODEL}")
+    print(f"  Model: {CONFIG.model}")
+    print(f"  Monitor: {CONFIG.monitor_index}")
     print(f"{'='*55}")
     print(f"\n🎯 Goal: {goal}")
     print(f"⚠️  Safety: Move mouse to corner to abort")
@@ -302,8 +517,8 @@ def run_agent(goal, max_cycles=30, delay=1.5, save_screenshots=False):
     print(f"💾 Logs: {LOGS_DIR}/")
     print()
     
-    if not API_KEY:
-        print("❌ Set MOONSHOT_API_KEY in .env")
+    if not CONFIG.api_key:
+        print("❌ Set MOONSHOT_API_KEY in .env or config.json")
         return
     
     logger = SessionLogger()
@@ -316,19 +531,14 @@ def run_agent(goal, max_cycles=30, delay=1.5, save_screenshots=False):
         for cycle in range(1, max_cycles + 1):
             print(f"[{cycle:2d}/{max_cycles}] ", end="", flush=True)
             
-            # Capture
-            screenshot_b64, screenshot_copy = capture_screen(save_copy)
-            
-            # Think
+            screenshot_b64, screenshot_copy = capture_screen(save_screenshots)
             action = get_next_action(screenshot_b64, goal, history)
             thought = action.get("thought", "")
             print(f"{thought[:50]}{'...' if len(thought) > 50 else ''}")
             
-            # Act
             cont, msg = execute_action(action)
             print(f"       → {msg}")
             
-            # Log
             logger.log_cycle(cycle, thought, action, msg, screenshot_copy)
             history.append({"action": action.get("action"), "result": msg})
             
@@ -355,51 +565,112 @@ def run_agent(goal, max_cycles=30, delay=1.5, save_screenshots=False):
 # CLI
 # ───────────────────────────────────────────────────────────────────────────────
 
+def print_help():
+    print("""ScreenAI - Desktop Vision Agent
+
+USAGE:
+  python screenai.py "<goal>" [options]     Run agent with goal
+  python screenai.py --list                  List recorded sessions
+  python screenai.py --replay <file> [spd]  Replay session
+  python screenai.py --skills                List saved skills
+  python screenai.py --skill <name> [spd]   Execute skill
+  python screenai.py --extract <session> <name>  Create skill from session
+  python screenai.py --monitors              List available monitors
+  python screenai.py --init-config           Create default config.json
+
+OPTIONS:
+  --screenshots          Save screenshot copies
+  --monitor N            Use monitor N (1=primary)
+  --cycles N             Max cycles (default: 30)
+  --delay SECONDS        Delay between cycles (default: 1.5)
+
+EXAMPLES:
+  python screenai.py "Open Chrome"
+  python screenai.py "Check Bitcoin price" --cycles 20 --delay 2
+  python screenai.py --skill open_chrome 2.0
+  python screenai.py --extract session_20250220_120000.jsonl open_chrome
+""")
+
 def main():
     import sys
     
     if len(sys.argv) < 2:
-        print("ScreenAI - Desktop Vision Agent")
-        print("\nUsage:")
-        print('  python screenai.py "<goal>" [max_cycles] [delay] [--screenshots]')
-        print('  python screenai.py --list')
-        print('  python screenai.py --replay <session_file> [speed]')
-        print("\nExamples:")
-        print('  python screenai.py "Open Chrome"')
-        print('  python screenai.py "Check Bitcoin price" 20 2 --screenshots')
-        print('  python screenai.py --list')
-        print('  python screenai.py --replay logs/session_20250220_120000.jsonl 2.0')
+        print_help()
         sys.exit(1)
     
     cmd = sys.argv[1]
+    args = sys.argv[2:]
     
-    if cmd == "--list":
+    # Parse common flags
+    save_screenshots = "--screenshots" in args
+    if "--monitor" in args:
+        idx = args.index("--monitor")
+        CONFIG.monitor_index = int(args[idx + 1])
+    
+    max_cycles = CONFIG.max_cycles
+    if "--cycles" in args:
+        idx = args.index("--cycles")
+        max_cycles = int(args[idx + 1])
+    
+    delay = CONFIG.delay
+    if "--delay" in args:
+        idx = args.index("--delay")
+        delay = float(args[idx + 1])
+    
+    # Commands
+    if cmd == "--help" or cmd == "-h":
+        print_help()
+    
+    elif cmd == "--list":
         list_sessions()
     
     elif cmd == "--replay":
-        if len(sys.argv) < 3:
+        if not args:
             print("Usage: --replay <session_file> [speed]")
             sys.exit(1)
-        session_file = sys.argv[2]
-        speed = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+        session_file = args[0]
+        speed = float(args[1]) if len(args) > 1 else 1.0
         replay_session(session_file, speed)
     
+    elif cmd == "--skills":
+        skills = SKILL_MANAGER.list_skills()
+        print(f"\n{'='*50}")
+        print("  🔧 Saved Skills")
+        print(f"{'='*50}\n")
+        for skill in skills:
+            print(f"• {skill['name']}")
+            print(f"  {skill.get('description', 'No description')}")
+            print(f"  {skill['actions_count']} actions | Created: {skill['created'][:10]}")
+            print()
+    
+    elif cmd == "--skill":
+        if not args:
+            print("Usage: --skill <name> [speed]")
+            sys.exit(1)
+        skill_name = args[0]
+        speed = float(args[1]) if len(args) > 1 else 1.0
+        SKILL_MANAGER.execute_skill(skill_name, speed)
+    
+    elif cmd == "--extract":
+        if len(args) < 2:
+            print("Usage: --extract <session_file> <skill_name> [description]")
+            sys.exit(1)
+        session_file = args[0]
+        skill_name = args[1]
+        description = args[2] if len(args) > 2 else ""
+        SKILL_MANAGER.extract_from_session(session_file, skill_name, description)
+    
+    elif cmd == "--monitors":
+        list_monitors()
+    
+    elif cmd == "--init-config":
+        CONFIG.save()
+        print(f"✅ Created config.json")
+        print(f"   Edit to customize settings")
+    
     else:
-        # Run agent
-        goal = sys.argv[1]
-        max_cycles = 30
-        delay = 1.5
-        save_screenshots = False
-        
-        for arg in sys.argv[2:]:
-            if arg == "--screenshots":
-                save_screenshots = True
-            elif arg.replace('.', '').isdigit():
-                if float(arg) < 10:  # Assume delay
-                    delay = float(arg)
-                else:
-                    max_cycles = int(arg)
-        
+        # Run agent with goal
+        goal = cmd
         run_agent(goal, max_cycles, delay, save_screenshots)
 
 if __name__ == "__main__":
