@@ -1479,6 +1479,29 @@ class ScreenAITray:
                       bg="#1e1e1e", fg="white", selectcolor="#2d2d2d",
                       activebackground="#1e1e1e", activeforeground="white").pack(anchor=tk.W, padx=5)
         
+        # AI Provider selection
+        provider_frame = tk.LabelFrame(content, text="AI Provider", 
+                                       bg="#1e1e1e", fg="white", font=("Segoe UI", 9))
+        provider_frame.pack(fill=tk.X, pady=5)
+        
+        self.provider_var = tk.StringVar(value=AI_MANAGER.current_provider or "auto")
+        
+        provider_btn_frame = tk.Frame(provider_frame, bg="#1e1e1e")
+        provider_btn_frame.pack(fill=tk.X, padx=5, pady=5)
+        
+        tk.Button(provider_btn_frame, text="🔄 Auto-Select", command=self.auto_select_provider,
+                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
+        
+        tk.Button(provider_btn_frame, text="📋 List Providers", command=self.list_providers,
+                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
+        
+        self.provider_label = tk.Label(provider_frame, text="Current: Detecting...", 
+                                       bg="#1e1e1e", fg="#888888", font=("Segoe UI", 8))
+        self.provider_label.pack(anchor=tk.W, padx=5)
+        
+        # Update provider label
+        self.update_provider_label()
+        
         # PowerShell actions
         ps_frame = tk.LabelFrame(content, text="PowerShell Tools", 
                                   bg="#1e1e1e", fg="white", font=("Segoe UI", 9))
@@ -1636,6 +1659,32 @@ class ScreenAITray:
             time.sleep(CONFIG.delay)
         
         AGENT_RUNNING = False
+    
+    def auto_select_provider(self):
+        """Auto-select best available provider"""
+        selected = AI_MANAGER.auto_select()
+        if selected:
+            self.log(f"✅ Auto-selected provider: {selected}")
+        else:
+            self.log("❌ No AI provider available")
+        self.update_provider_label()
+    
+    def list_providers(self):
+        """List all available providers"""
+        providers = AI_MANAGER.list_providers()
+        self.log("📋 AI Providers:")
+        for name, display_name, available, selected in providers:
+            status = "✅" if available else "❌"
+            sel_marker = " ← SELECTED" if selected else ""
+            self.log(f"  {status} {name}: {display_name}{sel_marker}")
+    
+    def update_provider_label(self):
+        """Update the provider status label"""
+        provider = AI_MANAGER.get_current()
+        if provider:
+            self.provider_label.config(text=f"Current: {provider.get_name()}", fg="#00ff00")
+        else:
+            self.provider_label.config(text="Current: None available", fg="#ff0000")
     
     def stop_agent(self):
         global AGENT_RUNNING
