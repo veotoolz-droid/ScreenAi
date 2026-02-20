@@ -134,21 +134,9 @@ class Config:
         for d in [self.temp_dir, self.logs_dir, self.skills_dir, self.plans_dir]:
             Path(d).mkdir(exist_ok=True)
 
+# Initialize CONFIG
 CONFIG = Config.load()
 CONFIG.ensure_dirs()
-
-# Initialize AI Manager after config is loaded
-AI_MANAGER = AIProviderManager()
-
-pyautogui.FAILSAFE = CONFIG.failsafe
-pyautogui.PAUSE = CONFIG.pause
-
-TEMP_DIR = Path(CONFIG.temp_dir)
-LOGS_DIR = Path(CONFIG.logs_dir)
-SKILLS_DIR = Path(CONFIG.skills_dir)
-PLANS_DIR = Path(CONFIG.plans_dir)
-SCREENSHOT_PATH = TEMP_DIR / "current.png"
-APPS_CACHE_PATH = Path(CONFIG.apps_cache_file)
 
 # ───────────────────────────────────────────────────────────────────────────────
 # AI PROVIDER ABSTRACTION
@@ -415,8 +403,31 @@ class AIProviderManager:
             result.append((name, provider.get_name(), available, selected))
         return result
 
-# Global provider manager (initialized after config)
-AI_MANAGER: Optional[AIProviderManager] = None
+# Initialize AI Manager after all provider classes are defined
+AI_MANAGER = AIProviderManager()
+
+# Set up PyAutoGUI
+pyautogui.FAILSAFE = CONFIG.failsafe
+pyautogui.PAUSE = CONFIG.pause
+
+# Set up paths
+TEMP_DIR = Path(CONFIG.temp_dir)
+LOGS_DIR = Path(CONFIG.logs_dir)
+SKILLS_DIR = Path(CONFIG.skills_dir)
+PLANS_DIR = Path(CONFIG.plans_dir)
+SCREENSHOT_PATH = TEMP_DIR / "current.png"
+APPS_CACHE_PATH = Path(CONFIG.apps_cache_file)
+
+# ───────────────────────────────────────────────────────────────────────────────
+# GLOBAL STATE
+# ───────────────────────────────────────────────────────────────────────────────
+
+AGENT_RUNNING = False
+AGENT_THREAD = None
+CURRENT_GOAL = ""
+CURRENT_PLAN = None
+STEP_CONFIRMED = threading.Event()
+STATUS_CALLBACK = None
 
 # ───────────────────────────────────────────────────────────────────────────────
 # PLANNING ENGINE
@@ -452,7 +463,6 @@ class PlanningEngine:
     """Break down complex goals into executable steps"""
     
     def __init__(self):
-        self.client = OpenAI(api_key=CONFIG.api_key, base_url=CONFIG.base_url)
         self.current_plan: Optional[Plan] = None
     
     def create_plan(self, goal: str, available_apps: Dict[str, Any]) -> Plan:
