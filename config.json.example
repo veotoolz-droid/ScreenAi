@@ -2,19 +2,55 @@
   "api_key": "",
   "base_url": "https://api.moonshot.cn/v1",
   "model": "kimi-k2-5",
+  "planner_model": "kimi-k2-5",
+  
+  "lmstudio_enabled": false,
+  "lmstudio_url": "http://localhost:1234/v1",
+  "lmstudio_model": "local",
+  
+  "ollama_enabled": true,
+  "ollama_url": "http://localhost:11434",
+  "ollama_model": "qwen2.5:14b",
+  
+  "custom_openai_enabled": false,
+  "custom_openai_url": "",
+  "custom_openai_key": "",
+  "custom_openai_model": "local",
+  
+  "provider_priority": ["ollama", "lmstudio", "moonshot"],
+  
   "max_cycles": 30,
   "delay": 1.5,
   "temperature": 0.1,
   "max_tokens": 800,
+  
+  "planning_enabled": true,
+  "visual_confirmation": true,
+  "confirm_each_step": false,
+  
   "failsafe": true,
   "pause": 0.05,
+  
   "monitor_index": 1,
   "save_screenshots": false,
+  
   "hotkey_trigger": "ctrl+shift+a",
   "hotkey_stop": "ctrl+shift+s",
   "hotkey_skill": "ctrl+shift+d",
+  "hotkey_confirm": "ctrl+shift+c",
+  
+  "default_browser": "chrome",
+  "default_email": "",
+  "prefer_free_tools": true,
+  
+  "cloud_sync_enabled": false,
+  "cloud_provider": "",
+  "cloud_api_key": "",
+  
   "temp_dir": "temp",
   "logs_dir": "logs",
   "skills_dir": "skills",
-  "config_file": "config.json"
+  "plans_dir": "plans",
+  "config_file": "config.json",
+  "apps_cache_file": "apps_cache.json"
 }
