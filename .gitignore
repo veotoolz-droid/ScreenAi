@@ -28,6 +28,13 @@ skills/
 # Config (user-specific)
 config.json
 
+# App cache
+apps_cache.json
+
+# Python
+__pycache__/
+*.pyc
+
 # OS
 .DS_Store
 Thumbs.db
