@@ -20,6 +20,7 @@ venv/
 
 # ScreenAI temp files
 temp/
+logs/
 *.png
 !assets/*.png
 
