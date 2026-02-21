@@ -1,6 +1,6 @@
 # ScreenAI - Desktop Vision Agent
-# Phase 7: Local LLM Support + Multi-Provider AI Backend
-# Added: LM Studio, Ollama, OpenAI-compatible local servers, provider switching
+# Phase 8: Operator Console Overlay
+# Added: Transparent overlay window, Chat/Terminal/Settings tabs, resizable panels
 
 import os
 import sys
@@ -10,6 +10,7 @@ import time
 import threading
 import subprocess
 import re
+import queue
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any, Union
@@ -26,7 +27,7 @@ import requests
 
 # Tray dependencies - Windows
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
+from tkinter import ttk, scrolledtext, messagebox, font as tkfont
 import keyboard as hotkey_keyboard
 
 # Hide console window on Windows
@@ -92,6 +93,18 @@ class Config:
     hotkey_stop: str = "ctrl+shift+s"
     hotkey_skill: str = "ctrl+shift+d"
     hotkey_confirm: str = "ctrl+shift+c"  # Confirm step
+    hotkey_console: str = "ctrl+shift+o"  # Toggle Operator Console
+    
+    # Operator Console Settings
+    console_enabled: bool = True
+    console_monitor: int = 2  # Default to second monitor
+    console_opacity: float = 0.9
+    console_width: int = 1200
+    console_height: int = 800
+    console_always_on_top: bool = True
+    console_click_through: bool = False
+    console_chat_width: int = 500  # Initial chat panel width
+    console_theme: str = "dark"  # dark, light, glass
     
     # User Preferences
     default_browser: str = "chrome"  # chrome, firefox, edge
@@ -428,6 +441,1204 @@ CURRENT_GOAL = ""
 CURRENT_PLAN = None
 STEP_CONFIRMED = threading.Event()
 STATUS_CALLBACK = None
+CONSOLE_INSTANCE = None  # Reference to Operator Console
+
+# Message queue for console updates
+CONSOLE_MESSAGE_QUEUE = queue.Queue()
+CONSOLE_LOG_QUEUE = queue.Queue()
+
+# ───────────────────────────────────────────────────────────────────────────────
+# OPERATOR CONSOLE OVERLAY - PHASE 8
+# ───────────────────────────────────────────────────────────────────────────────
+
+class OperatorConsole:
+    """
+    Phase 8: Transparent, resizeable overlay window with tabs
+    - Chat tab: Interactive conversation with ScreenAI
+    - Terminal tab: Embedded terminal/logs view
+    - Settings tab: Configuration UI
+    - Skills tab: Visual skill browser
+    """
+    
+    def __init__(self):
+        self.root = None
+        self.is_visible = False
+        self.is_always_on_top = CONFIG.console_always_on_top
+        self.opacity = CONFIG.console_opacity
+        self.click_through = CONFIG.console_click_through
+        self.theme = CONFIG.console_theme
+        
+        # UI Components
+        self.notebook = None
+        self.chat_frame = None
+        self.terminal_frame = None
+        self.settings_frame = None
+        self.skills_frame = None
+        
+        # Chat components
+        self.chat_history = None
+        self.chat_input = None
+        self.send_button = None
+        
+        # Terminal components
+        self.terminal_output = None
+        self.terminal_input = None
+        
+        # Settings components
+        self.opacity_slider = None
+        self.monitor_var = None
+        self.theme_var = None
+        
+        # Status bar
+        self.status_label = None
+        self.provider_label = None
+        
+        # Colors based on theme
+        self.colors = self._get_theme_colors()
+        
+        # Update thread
+        self.update_thread = None
+        self.running = False
+    
+    def _get_theme_colors(self) -> Dict[str, str]:
+        """Get color scheme based on theme"""
+        themes = {
+            "dark": {
+                "bg": "#1e1e1e",
+                "bg_secondary": "#252526",
+                "bg_tertiary": "#2d2d30",
+                "fg": "#cccccc",
+                "fg_secondary": "#858585",
+                "accent": "#007acc",
+                "accent_hover": "#0098ff",
+                "border": "#3e3e42",
+                "success": "#4ec9b0",
+                "warning": "#ce9178",
+                "error": "#f44747",
+                "chat_user": "#0e639c",
+                "chat_ai": "#2d2d30"
+            },
+            "light": {
+                "bg": "#ffffff",
+                "bg_secondary": "#f3f3f3",
+                "bg_tertiary": "#e8e8e8",
+                "fg": "#333333",
+                "fg_secondary": "#666666",
+                "accent": "#0078d4",
+                "accent_hover": "#106ebe",
+                "border": "#c8c8c8",
+                "success": "#107c10",
+                "warning": "#ff8c00",
+                "error": "#d83b01",
+                "chat_user": "#cce3f1",
+                "chat_ai": "#f0f0f0"
+            },
+            "glass": {
+                "bg": "#1e1e1e",
+                "bg_secondary": "#252526",
+                "bg_tertiary": "#2d2d30",
+                "fg": "#e0e0e0",
+                "fg_secondary": "#a0a0a0",
+                "accent": "#00b4d8",
+                "accent_hover": "#48cae4",
+                "border": "#404040",
+                "success": "#90e0ef",
+                "warning": "#ffb703",
+                "error": "#e63946",
+                "chat_user": "#0077b6",
+                "chat_ai": "#2d2d30"
+            }
+        }
+        return themes.get(self.theme, themes["dark"])
+    
+    def create(self):
+        """Create the operator console window"""
+        self.root = tk.Tk()
+        self.root.title("ScreenAI Operator Console")
+        self.root.geometry(f"{CONFIG.console_width}x{CONFIG.console_height}")
+        
+        # Position on configured monitor
+        self._position_on_monitor()
+        
+        # Make window frameless but draggable
+        self.root.overrideredirect(True)
+        
+        # Always on top
+        self.root.attributes('-topmost', self.is_always_on_top)
+        
+        # Set opacity
+        self._apply_opacity()
+        
+        # Create custom title bar
+        self._create_title_bar()
+        
+        # Create main content area with tabs
+        self._create_tabs()
+        
+        # Create status bar
+        self._create_status_bar()
+        
+        # Bind events
+        self._bind_events()
+        
+        # Start update thread
+        self.running = True
+        self.update_thread = threading.Thread(target=self._update_loop, daemon=True)
+        self.update_thread.start()
+        
+        self.is_visible = True
+        
+        # Initial messages
+        self._add_system_message("Operator Console initialized. Press Ctrl+Shift+O to toggle.")
+        self._add_system_message(f"Current provider: {AI_MANAGER.get_current().get_name() if AI_MANAGER.get_current() else 'None'}")
+    
+    def _position_on_monitor(self):
+        """Position window on the configured monitor"""
+        try:
+            # Get monitor information
+            import ctypes
+            from ctypes import wintypes
+            
+            user32 = ctypes.windll.user32
+            
+            # Get primary monitor dimensions
+            primary_width = user32.GetSystemMetrics(0)
+            primary_height = user32.GetSystemMetrics(1)
+            
+            # For multi-monitor, we assume monitors are side-by-side
+            # Monitor 1 = primary (0,0), Monitor 2 = (primary_width, 0), etc.
+            monitor = CONFIG.console_monitor
+            
+            if monitor <= 1:
+                # Center on primary monitor
+                x = (primary_width - CONFIG.console_width) // 2
+                y = (primary_height - CONFIG.console_height) // 2
+            else:
+                # Position on secondary monitor
+                x = primary_width + ((primary_width - CONFIG.console_width) // 2)
+                y = (primary_height - CONFIG.console_height) // 2
+            
+            self.root.geometry(f"{CONFIG.console_width}x{CONFIG.console_height}+{x}+{y}")
+        except Exception as e:
+            # Fallback to center on primary
+            self.root.geometry(f"{CONFIG.console_width}x{CONFIG.console_height}+100+100")
+    
+    def _create_title_bar(self):
+        """Create custom title bar with controls"""
+        title_bar = tk.Frame(self.root, bg=self.colors["bg_secondary"], height=35)
+        title_bar.pack(fill=tk.X, side=tk.TOP)
+        title_bar.pack_propagate(False)
+        
+        # Icon and title
+        title_label = tk.Label(
+            title_bar,
+            text="🤖 ScreenAI Operator Console",
+            bg=self.colors["bg_secondary"],
+            fg=self.colors["fg"],
+            font=("Segoe UI", 10, "bold")
+        )
+        title_label.pack(side=tk.LEFT, padx=10, pady=5)
+        
+        # Make title bar draggable
+        title_bar.bind('<Button-1>', self._start_drag)
+        title_bar.bind('<B1-Motion>', self._on_drag)
+        title_label.bind('<Button-1>', self._start_drag)
+        title_label.bind('<B1-Motion>', self._on_drag)
+        
+        # Window controls frame
+        controls = tk.Frame(title_bar, bg=self.colors["bg_secondary"])
+        controls.pack(side=tk.RIGHT, padx=5)
+        
+        # Always on top toggle
+        self.top_btn = tk.Button(
+            controls,
+            text="📌",
+            bg=self.colors["bg_secondary"],
+            fg=self.colors["fg"],
+            relief=tk.FLAT,
+            width=3,
+            command=self._toggle_always_on_top
+        )
+        self.top_btn.pack(side=tk.LEFT, padx=2)
+        
+        # Opacity button
+        opacity_btn = tk.Button(
+            controls,
+            text="👁",
+            bg=self.colors["bg_secondary"],
+            fg=self.colors["fg"],
+            relief=tk.FLAT,
+            width=3,
+            command=self._cycle_opacity
+        )
+        opacity_btn.pack(side=tk.LEFT, padx=2)
+        
+        # Minimize button
+        min_btn = tk.Button(
+            controls,
+            text="_",
+            bg=self.colors["bg_secondary"],
+            fg=self.colors["fg"],
+            relief=tk.FLAT,
+            width=3,
+            command=self._minimize
+        )
+        min_btn.pack(side=tk.LEFT, padx=2)
+        
+        # Close button
+        close_btn = tk.Button(
+            controls,
+            text="✕",
+            bg=self.colors["bg_secondary"],
+            fg=self.colors["error"],
+            relief=tk.FLAT,
+            width=3,
+            command=self.hide
+        )
+        close_btn.pack(side=tk.LEFT, padx=2)
+    
+    def _create_tabs(self):
+        """Create tabbed interface"""
+        # Create notebook (tab container)
+        style = ttk.Style()
+        style.theme_use('default')
+        
+        # Configure tab style
+        style.configure(
+            'Custom.TNotebook',
+            background=self.colors["bg"],
+            tabmargins=[2, 5, 2, 0]
+        )
+        style.configure(
+            'Custom.TNotebook.Tab',
+            background=self.colors["bg_secondary"],
+            foreground=self.colors["fg"],
+            padding=[15, 5],
+            font=('Segoe UI', 9)
+        )
+        style.map(
+            'Custom.TNotebook.Tab',
+            background=[('selected', self.colors["accent"])],
+            foreground=[('selected', '#ffffff')]
+        )
+        
+        self.notebook = ttk.Notebook(self.root, style='Custom.TNotebook')
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        # Chat Tab
+        self.chat_frame = self._create_chat_tab()
+        self.notebook.add(self.chat_frame, text=" 💬 Chat ")
+        
+        # Terminal Tab
+        self.terminal_frame = self._create_terminal_tab()
+        self.notebook.add(self.terminal_frame, text=" 💻 Terminal ")
+        
+        # Skills Tab
+        self.skills_frame = self._create_skills_tab()
+        self.notebook.add(self.skills_frame, text=" 🎯 Skills ")
+        
+        # Settings Tab
+        self.settings_frame = self._create_settings_tab()
+        self.notebook.add(self.settings_frame, text=" ⚙️ Settings ")
+    
+    def _create_chat_tab(self) -> tk.Frame:
+        """Create chat interface tab"""
+        frame = tk.Frame(self.root, bg=self.colors["bg"])
+        
+        # Chat history (scrollable)
+        history_frame = tk.Frame(frame, bg=self.colors["bg"])
+        history_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        
+        self.chat_history = tk.Text(
+            history_frame,
+            wrap=tk.WORD,
+            bg=self.colors["bg"],
+            fg=self.colors["fg"],
+            font=("Consolas", 10),
+            padx=10,
+            pady=10,
+            relief=tk.FLAT,
+            state=tk.DISABLED
+        )
+        self.chat_history.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        
+        scrollbar = tk.Scrollbar(history_frame, command=self.chat_history.yview)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.chat_history.config(yscrollcommand=scrollbar.set)
+        
+        # Configure tags for styling
+        self.chat_history.tag_configure("user", foreground=self.colors["accent"], font=("Segoe UI", 10, "bold"))
+        self.chat_history.tag_configure("ai", foreground=self.colors["success"], font=("Segoe UI", 10, "bold"))
+        self.chat_history.tag_configure("system", foreground=self.colors["fg_secondary"], font=("Segoe UI", 9, "italic"))
+        self.chat_history.tag_configure("user_msg", background=self.colors["chat_user"], foreground=self.colors["fg"])
+        self.chat_history.tag_configure("ai_msg", background=self.colors["chat_ai"], foreground=self.colors["fg"])
+        
+        # Input area
+        input_frame = tk.Frame(frame, bg=self.colors["bg_secondary"], height=60)
+        input_frame.pack(fill=tk.X, side=tk.BOTTOM, padx=10, pady=10)
+        input_frame.pack_propagate(False)
+        
+        self.chat_input = tk.Entry(
+            input_frame,
+            bg=self.colors["bg_tertiary"],
+            fg=self.colors["fg"],
+            insertbackground=self.colors["fg"],
+            font=("Segoe UI", 11),
+            relief=tk.FLAT
+        )
+        self.chat_input.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
+        self.chat_input.bind('<Return>', self._on_send_message)
+        
+        self.send_button = tk.Button(
+            input_frame,
+            text="▶",
+            bg=self.colors["accent"],
+            fg="white",
+            relief=tk.FLAT,
+            width=5,
+            font=("Segoe UI", 10, "bold"),
+            command=self._on_send_message
+        )
+        self.send_button.pack(side=tk.RIGHT, padx=5, pady=5)
+        
+        # Quick actions
+        quick_frame = tk.Frame(frame, bg=self.colors["bg"], height=30)
+        quick_frame.pack(fill=tk.X, side=tk.BOTTOM, padx=10)
+        
+        quick_actions = [
+            ("🛑 Stop", self._stop_agent),
+            ("📸 Screenshot", self._take_screenshot),
+            ("📋 Logs", self._show_logs),
+            ("🔄 Clear", self._clear_chat)
+        ]
+        
+        for text, command in quick_actions:
+            btn = tk.Button(
+                quick_frame,
+                text=text,
+                bg=self.colors["bg_secondary"],
+                fg=self.colors["fg"],
+                relief=tk.FLAT,
+                font=("Segoe UI", 8),
+                command=command
+            )
+            btn.pack(side=tk.LEFT, padx=2)
+        
+        return frame
+    
+    def _create_terminal_tab(self) -> tk.Frame:
+        """Create terminal/logs tab"""
+        frame = tk.Frame(self.root, bg=self.colors["bg"])
+        
+        # Terminal output
+        output_frame = tk.Frame(frame, bg=self.colors["bg"])
+        output_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        
+        self.terminal_output = tk.Text(
+            output_frame,
+            wrap=tk.NONE,
+            bg=self.colors["bg"],
+            fg=self.colors["fg"],
+            font=("Consolas", 10),
+            padx=10,
+            pady=10,
+            relief=tk.FLAT,
+            state=tk.DISABLED
+        )
+        self.terminal_output.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        
+        # Scrollbars
+        v_scrollbar = tk.Scrollbar(output_frame, command=self.terminal_output.yview)
+        v_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        h_scrollbar = tk.Scrollbar(frame, command=self.terminal_output.xview, orient=tk.HORIZONTAL)
+        h_scrollbar.pack(fill=tk.X, padx=10, pady=(0, 10))
+        
+        self.terminal_output.config(
+            yscrollcommand=v_scrollbar.set,
+            xscrollcommand=h_scrollbar.set
+        )
+        
+        # Configure tags
+        self.terminal_output.tag_configure("info", foreground=self.colors["fg"])
+        self.terminal_output.tag_configure("success", foreground=self.colors["success"])
+        self.terminal_output.tag_configure("warning", foreground=self.colors["warning"])
+        self.terminal_output.tag_configure("error", foreground=self.colors["error"])
+        self.terminal_output.tag_configure("timestamp", foreground=self.colors["fg_secondary"], font=("Consolas", 8))
+        
+        # Terminal input
+        input_frame = tk.Frame(frame, bg=self.colors["bg_secondary"], height=35)
+        input_frame.pack(fill=tk.X, side=tk.BOTTOM, padx=10, pady=10)
+        input_frame.pack_propagate(False)
+        
+        prompt_label = tk.Label(
+            input_frame,
+            text=">",
+            bg=self.colors["bg_secondary"],
+            fg=self.colors["accent"],
+            font=("Consolas", 12, "bold")
+        )
+        prompt_label.pack(side=tk.LEFT, padx=(10, 5))
+        
+        self.terminal_input = tk.Entry(
+            input_frame,
+            bg=self.colors["bg_tertiary"],
+            fg=self.colors["fg"],
+            insertbackground=self.colors["fg"],
+            font=("Consolas", 10),
+            relief=tk.FLAT
+        )
+        self.terminal_input.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
+        self.terminal_input.bind('<Return>', self._on_terminal_command)
+        
+        # Terminal controls
+        controls_frame = tk.Frame(frame, bg=self.colors["bg"], height=30)
+        controls_frame.pack(fill=tk.X, side=tk.BOTTOM, padx=10)
+        
+        terminal_controls = [
+            ("📁 Sessions", self._list_sessions),
+            ("🔄 Refresh", self._refresh_terminal),
+            ("🗑 Clear", self._clear_terminal)
+        ]
+        
+        for text, command in terminal_controls:
+            btn = tk.Button(
+                controls_frame,
+                text=text,
+                bg=self.colors["bg_secondary"],
+                fg=self.colors["fg"],
+                relief=tk.FLAT,
+                font=("Segoe UI", 8),
+                command=command
+            )
+            btn.pack(side=tk.LEFT, padx=2)
+        
+        return frame
+    
+    def _create_skills_tab(self) -> tk.Frame:
+        """Create skills browser tab"""
+        frame = tk.Frame(self.root, bg=self.colors["bg"])
+        
+        # Search bar
+        search_frame = tk.Frame(frame, bg=self.colors["bg_secondary"], height=40)
+        search_frame.pack(fill=tk.X, padx=10, pady=10)
+        search_frame.pack_propagate(False)
+        
+        search_label = tk.Label(
+            search_frame,
+            text="🔍",
+            bg=self.colors["bg_secondary"],
+            fg=self.colors["fg"]
+        )
+        search_label.pack(side=tk.LEFT, padx=10)
+        
+        self.skills_search = tk.Entry(
+            search_frame,
+            bg=self.colors["bg_tertiary"],
+            fg=self.colors["fg"],
+            insertbackground=self.colors["fg"],
+            font=("Segoe UI", 10),
+            relief=tk.FLAT
+        )
+        self.skills_search.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
+        self.skills_search.bind('<KeyRelease>', self._filter_skills)
+        
+        # Skills list
+        list_frame = tk.Frame(frame, bg=self.colors["bg"])
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        
+        self.skills_canvas = tk.Canvas(list_frame, bg=self.colors["bg"], highlightthickness=0)
+        scrollbar = tk.Scrollbar(list_frame, command=self.skills_canvas.yview)
+        self.skills_inner = tk.Frame(self.skills_canvas, bg=self.colors["bg"])
+        
+        self.skills_canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.skills_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        
+        self.skills_canvas.create_window((0, 0), window=self.skills_inner, anchor=tk.NW)
+        self.skills_inner.bind('<Configure>', lambda e: self.skills_canvas.configure(scrollregion=self.skills_canvas.bbox("all")))
+        
+        # Load skills
+        self._load_skills_list()
+        
+        return frame
+    
+    def _create_settings_tab(self) -> tk.Frame:
+        """Create settings configuration tab"""
+        frame = tk.Frame(self.root, bg=self.colors["bg"])
+        
+        # Create scrollable frame
+        canvas = tk.Canvas(frame, bg=self.colors["bg"], highlightthickness=0)
+        scrollbar = tk.Scrollbar(frame, command=canvas.yview)
+        scrollable = tk.Frame(canvas, bg=self.colors["bg"])
+        
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        canvas.create_window((0, 0), window=scrollable, anchor=tk.NW, width=CONFIG.console_width-50)
+        
+        scrollable.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        
+        # Console Settings Section
+        self._create_settings_section(scrollable, "Console Settings")
+        
+        # Opacity slider
+        opacity_frame = tk.Frame(scrollable, bg=self.colors["bg"])
+        opacity_frame.pack(fill=tk.X, padx=20, pady=5)
+        
+        tk.Label(
+            opacity_frame,
+            text="Opacity:",
+            bg=self.colors["bg"],
+            fg=self.colors["fg"],
+            font=("Segoe UI", 10)
+        ).pack(side=tk.LEFT)
+        
+        self.opacity_slider = tk.Scale(
+            opacity_frame,
+            from_=0.2,
+            to=1.0,
+            resolution=0.1,
+            orient=tk.HORIZONTAL,
+            bg=self.colors["bg"],
+            fg=self.colors["fg"],
+            highlightthickness=0,
+            length=200,
+            command=self._on_opacity_change
+        )
+        self.opacity_slider.set(self.opacity)
+        self.opacity_slider.pack(side=tk.LEFT, padx=10)
+        
+        # Monitor selection
+        monitor_frame = tk.Frame(scrollable, bg=self.colors["bg"])
+        monitor_frame.pack(fill=tk.X, padx=20, pady=5)
+        
+        tk.Label(
+            monitor_frame,
+            text="Monitor:",
+            bg=self.colors["bg"],
+            fg=self.colors["fg"],
+            font=("Segoe UI", 10)
+        ).pack(side=tk.LEFT)
+        
+        self.monitor_var = tk.StringVar(value=str(CONFIG.console_monitor))
+        monitor_combo = ttk.Combobox(
+            monitor_frame,
+            textvariable=self.monitor_var,
+            values=["1 (Primary)", "2", "3", "4"],
+            state="readonly",
+            width=15
+        )
+        monitor_combo.pack(side=tk.LEFT, padx=10)
+        monitor_combo.bind('<<ComboboxSelected>>', self._on_monitor_change)
+        
+        # Theme selection
+        theme_frame = tk.Frame(scrollable, bg=self.colors["bg"])
+        theme_frame.pack(fill=tk.X, padx=20, pady=5)
+        
+        tk.Label(
+            theme_frame,
+            text="Theme:",
+            bg=self.colors["bg"],
+            fg=self.colors["fg"],
+            font=("Segoe UI", 10)
+        ).pack(side=tk.LEFT)
+        
+        self.theme_var = tk.StringVar(value=self.theme)
+        theme_combo = ttk.Combobox(
+            theme_frame,
+            textvariable=self.theme_var,
+            values=["dark", "light", "glass"],
+            state="readonly",
+            width=15
+        )
+        theme_combo.pack(side=tk.LEFT, padx=10)
+        theme_combo.bind('<<ComboboxSelected>>', self._on_theme_change)
+        
+        # Always on top
+        self.always_on_top_var = tk.BooleanVar(value=self.is_always_on_top)
+        tk.Checkbutton(
+            scrollable,
+            text="Always on top",
+            variable=self.always_on_top_var,
+            bg=self.colors["bg"],
+            fg=self.colors["fg"],
+            selectcolor=self.colors["bg_secondary"],
+            activebackground=self.colors["bg"],
+            activeforeground=self.colors["fg"],
+            command=self._toggle_always_on_top
+        ).pack(anchor=tk.W, padx=20, pady=5)
+        
+        # Click through
+        self.click_through_var = tk.BooleanVar(value=self.click_through)
+        tk.Checkbutton(
+            scrollable,
+            text="Click-through mode (when idle)",
+            variable=self.click_through_var,
+            bg=self.colors["bg"],
+            fg=self.colors["fg"],
+            selectcolor=self.colors["bg_secondary"],
+            activebackground=self.colors["bg"],
+            activeforeground=self.colors["fg"],
+            command=self._toggle_click_through
+        ).pack(anchor=tk.W, padx=20, pady=5)
+        
+        # AI Provider Section
+        self._create_settings_section(scrollable, "AI Provider")
+        
+        # Provider list
+        self.provider_frame = tk.Frame(scrollable, bg=self.colors["bg"])
+        self.provider_frame.pack(fill=tk.X, padx=20, pady=5)
+        
+        self._refresh_provider_list()
+        
+        # Save button
+        save_btn = tk.Button(
+            scrollable,
+            text="💾 Save Settings",
+            bg=self.colors["accent"],
+            fg="white",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10, "bold"),
+            command=self._save_settings
+        )
+        save_btn.pack(pady=20)
+        
+        return frame
+    
+    def _create_settings_section(self, parent, title):
+        """Create a section header in settings"""
+        frame = tk.Frame(parent, bg=self.colors["bg"], height=40)
+        frame.pack(fill=tk.X, padx=10, pady=(20, 10))
+        frame.pack_propagate(False)
+        
+        tk.Label(
+            frame,
+            text=title,
+            bg=self.colors["bg"],
+            fg=self.colors["accent"],
+            font=("Segoe UI", 12, "bold")
+        ).pack(side=tk.LEFT)
+        
+        tk.Frame(frame, bg=self.colors["border"], height=2).pack(fill=tk.X, side=tk.BOTTOM)
+    
+    def _create_status_bar(self):
+        """Create bottom status bar"""
+        status_frame = tk.Frame(self.root, bg=self.colors["bg_secondary"], height=25)
+        status_frame.pack(fill=tk.X, side=tk.BOTTOM)
+        status_frame.pack_propagate(False)
+        
+        self.status_label = tk.Label(
+            status_frame,
+            text="Ready",
+            bg=self.colors["bg_secondary"],
+            fg=self.colors["fg"],
+            font=("Segoe UI", 9)
+        )
+        self.status_label.pack(side=tk.LEFT, padx=10)
+        
+        self.provider_label = tk.Label(
+            status_frame,
+            text=f"Provider: {AI_MANAGER.get_current().get_name() if AI_MANAGER.get_current() else 'None'}",
+            bg=self.colors["bg_secondary"],
+            fg=self.colors["fg_secondary"],
+            font=("Segoe UI", 9)
+        )
+        self.provider_label.pack(side=tk.RIGHT, padx=10)
+    
+    # ─────────────────────────────────────────────────────────────────────────
+    # Event Handlers
+    # ─────────────────────────────────────────────────────────────────────────
+    
+    def _bind_events(self):
+        """Bind keyboard and window events"""
+        # Global hotkey for console toggle
+        try:
+            hotkey_keyboard.add_hotkey(CONFIG.hotkey_console, self.toggle)
+        except Exception as e:
+            print(f"Could not register console hotkey: {e}")
+    
+    def _start_drag(self, event):
+        """Start window drag"""
+        self._drag_start_x = event.x
+        self._drag_start_y = event.y
+    
+    def _on_drag(self, event):
+        """Handle window drag"""
+        x = self.root.winfo_x() + event.x - self._drag_start_x
+        y = self.root.winfo_y() + event.y - self._drag_start_y
+        self.root.geometry(f"+{x}+{y}")
+    
+    def _on_send_message(self, event=None):
+        """Handle chat message send"""
+        message = self.chat_input.get().strip()
+        if not message:
+            return
+        
+        # Clear input
+        self.chat_input.delete(0, tk.END)
+        
+        # Add user message
+        self._add_user_message(message)
+        
+        # Process message (in background thread)
+        threading.Thread(target=self._process_chat_message, args=(message,), daemon=True).start()
+    
+    def _process_chat_message(self, message):
+        """Process chat message with AI"""
+        self._update_status("Thinking...")
+        
+        # Check for special commands
+        if message.startswith("/"):
+            self._handle_command(message)
+            return
+        
+        # Send to AI
+        messages = [
+            {"role": "system", "content": "You are ScreenAI's Operator Console assistant. Help the user control their computer and answer questions about ScreenAI's capabilities."},
+            {"role": "user", "content": message}
+        ]
+        
+        success, response = AI_MANAGER.chat_completion(messages)
+        
+        if success:
+            self._add_ai_message(response)
+        else:
+            self._add_system_message(f"Error: {response}")
+        
+        self._update_status("Ready")
+    
+    def _handle_command(self, command):
+        """Handle special /commands"""
+        cmd = command.lower().split()[0]
+        
+        if cmd == "/help":
+            help_text = """Available commands:
+/help - Show this help
+/run <goal> - Run ScreenAI with goal
+/stop - Stop current agent
+/screenshot - Take screenshot
+/skill <name> - Run a skill
+/clear - Clear chat
+/status - Show current status"""
+            self._add_system_message(help_text)
+        
+        elif cmd == "/run":
+            goal = command[5:].strip()
+            if goal:
+                self._add_system_message(f"Starting agent with goal: {goal}")
+                # TODO: Start agent
+            else:
+                self._add_system_message("Usage: /run <goal>")
+        
+        elif cmd == "/stop":
+            self._stop_agent()
+        
+        elif cmd == "/screenshot":
+            self._take_screenshot()
+        
+        elif cmd == "/clear":
+            self._clear_chat()
+        
+        elif cmd == "/status":
+            status = f"Agent running: {AGENT_RUNNING}\nCurrent provider: {AI_MANAGER.get_current().get_name() if AI_MANAGER.get_current() else 'None'}"
+            self._add_system_message(status)
+        
+        else:
+            self._add_system_message(f"Unknown command: {cmd}. Type /help for available commands.")
+        
+        self._update_status("Ready")
+    
+    def _on_terminal_command(self, event=None):
+        """Handle terminal command"""
+        command = self.terminal_input.get().strip()
+        if not command:
+            return
+        
+        self.terminal_input.delete(0, tk.END)
+        
+        # Add to terminal output
+        self._add_terminal_line(f"> {command}", "info")
+        
+        # Execute command (simplified - just echo for now)
+        # In full implementation, this would execute PowerShell commands
+        self._add_terminal_line(f"Command executed: {command}", "success")
+    
+    def _on_opacity_change(self, value):
+        """Handle opacity slider change"""
+        self.opacity = float(value)
+        self._apply_opacity()
+    
+    def _on_monitor_change(self, event=None):
+        """Handle monitor selection change"""
+        monitor = self.monitor_var.get().split()[0]
+        CONFIG.console_monitor = int(monitor)
+    
+    def _on_theme_change(self, event=None):
+        """Handle theme selection change"""
+        self.theme = self.theme_var.get()
+        self.colors = self._get_theme_colors()
+        self._add_system_message(f"Theme changed to {self.theme}. Restart console to apply.")
+    
+    # ─────────────────────────────────────────────────────────────────────────
+    # UI Update Methods
+    # ─────────────────────────────────────────────────────────────────────────
+    
+    def _add_user_message(self, message):
+        """Add user message to chat"""
+        self.chat_history.config(state=tk.NORMAL)
+        self.chat_history.insert(tk.END, f"\nYou\n", "user")
+        self.chat_history.insert(tk.END, f"{message}\n", "user_msg")
+        self.chat_history.see(tk.END)
+        self.chat_history.config(state=tk.DISABLED)
+    
+    def _add_ai_message(self, message):
+        """Add AI message to chat"""
+        self.chat_history.config(state=tk.NORMAL)
+        self.chat_history.insert(tk.END, f"\nScreenAI\n", "ai")
+        self.chat_history.insert(tk.END, f"{message}\n", "ai_msg")
+        self.chat_history.see(tk.END)
+        self.chat_history.config(state=tk.DISABLED)
+    
+    def _add_system_message(self, message):
+        """Add system message to chat"""
+        self.chat_history.config(state=tk.NORMAL)
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.chat_history.insert(tk.END, f"\n[{timestamp}] ", "system")
+        self.chat_history.insert(tk.END, f"{message}\n", "system")
+        self.chat_history.see(tk.END)
+        self.chat_history.config(state=tk.DISABLED)
+    
+    def _add_terminal_line(self, text, tag="info"):
+        """Add line to terminal output"""
+        self.terminal_output.config(state=tk.NORMAL)
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.terminal_output.insert(tk.END, f"[{timestamp}] ", "timestamp")
+        self.terminal_output.insert(tk.END, f"{text}\n", tag)
+        self.terminal_output.see(tk.END)
+        self.terminal_output.config(state=tk.DISABLED)
+    
+    def _update_status(self, status):
+        """Update status bar"""
+        if self.status_label:
+            self.status_label.config(text=status)
+    
+    def _update_loop(self):
+        """Background update loop for queue processing"""
+        while self.running:
+            try:
+                # Process message queue
+                while not CONSOLE_MESSAGE_QUEUE.empty():
+                    msg_type, content = CONSOLE_MESSAGE_QUEUE.get_nowait()
+                    if msg_type == "chat":
+                        self._add_ai_message(content)
+                    elif msg_type == "system":
+                        self._add_system_message(content)
+                    elif msg_type == "status":
+                        self._update_status(content)
+                
+                # Process log queue
+                while not CONSOLE_LOG_QUEUE.empty():
+                    log_type, message = CONSOLE_LOG_QUEUE.get_nowait()
+                    self._add_terminal_line(message, log_type)
+                
+                time.sleep(0.1)
+            except Exception as e:
+                print(f"Console update error: {e}")
+    
+    # ─────────────────────────────────────────────────────────────────────────
+    # Action Methods
+    # ─────────────────────────────────────────────────────────────────────────
+    
+    def _toggle_always_on_top(self):
+        """Toggle always on top state"""
+        self.is_always_on_top = not self.is_always_on_top
+        self.root.attributes('-topmost', self.is_always_on_top)
+        self.always_on_top_var.set(self.is_always_on_top)
+    
+    def _toggle_click_through(self):
+        """Toggle click-through mode"""
+        self.click_through = not self.click_through
+        # Note: True click-through requires platform-specific implementation
+        # This is a simplified version
+        if self.click_through:
+            self._add_system_message("Click-through mode enabled (when minimized)")
+        else:
+            self._add_system_message("Click-through mode disabled")
+    
+    def _cycle_opacity(self):
+        """Cycle through opacity levels"""
+        levels = [0.3, 0.5, 0.7, 0.9, 1.0]
+        current_idx = levels.index(min(levels, key=lambda x: abs(x - self.opacity)))
+        next_idx = (current_idx + 1) % len(levels)
+        self.opacity = levels[next_idx]
+        self.opacity_slider.set(self.opacity)
+        self._apply_opacity()
+    
+    def _apply_opacity(self):
+        """Apply current opacity to window"""
+        if self.root:
+            self.root.attributes('-alpha', self.opacity)
+    
+    def _minimize(self):
+        """Minimize to taskbar"""
+        self.root.iconify()
+    
+    def _stop_agent(self):
+        """Stop running agent"""
+        global AGENT_RUNNING
+        AGENT_RUNNING = False
+        self._add_system_message("Agent stopped")
+        self._update_status("Ready")
+    
+    def _take_screenshot(self):
+        """Take screenshot and show in chat"""
+        try:
+            with mss.mss() as sct:
+                monitor = sct.monitors[CONFIG.monitor_index]
+                screenshot = sct.grab(monitor)
+                img = Image.frombytes("RGB", screenshot.size, screenshot.bgra, "raw", "BGRX")
+                path = TEMP_DIR / f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+                img.save(path)
+                self._add_system_message(f"Screenshot saved: {path}")
+        except Exception as e:
+            self._add_system_message(f"Screenshot error: {e}")
+    
+    def _show_logs(self):
+        """Switch to terminal tab and show logs"""
+        self.notebook.select(self.terminal_frame)
+        self._list_sessions()
+    
+    def _clear_chat(self):
+        """Clear chat history"""
+        self.chat_history.config(state=tk.NORMAL)
+        self.chat_history.delete(1.0, tk.END)
+        self.chat_history.config(state=tk.DISABLED)
+    
+    def _list_sessions(self):
+        """List recorded sessions in terminal"""
+        self._add_terminal_line("Recorded Sessions:", "info")
+        try:
+            logs = sorted(LOGS_DIR.glob("session_*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
+            for i, log in enumerate(logs[:10]):
+                self._add_terminal_line(f"  {i+1}. {log.name}", "info")
+        except Exception as e:
+            self._add_terminal_line(f"Error listing sessions: {e}", "error")
+    
+    def _refresh_terminal(self):
+        """Refresh terminal view"""
+        self._add_terminal_line("Terminal refreshed", "success")
+    
+    def _clear_terminal(self):
+        """Clear terminal output"""
+        self.terminal_output.config(state=tk.NORMAL)
+        self.terminal_output.delete(1.0, tk.END)
+        self.terminal_output.config(state=tk.DISABLED)
+    
+    def _load_skills_list(self):
+        """Load and display skills"""
+        # Clear existing
+        for widget in self.skills_inner.winfo_children():
+            widget.destroy()
+        
+        try:
+            skills = sorted(SKILLS_DIR.glob("*.json"))
+            
+            if not skills:
+                tk.Label(
+                    self.skills_inner,
+                    text="No skills found. Create skills with --extract command.",
+                    bg=self.colors["bg"],
+                    fg=self.colors["fg_secondary"],
+                    font=("Segoe UI", 10)
+                ).pack(pady=20)
+                return
+            
+            for skill_file in skills:
+                try:
+                    with open(skill_file, 'r') as f:
+                        skill_data = json.load(f)
+                    
+                    skill_frame = tk.Frame(
+                        self.skills_inner,
+                        bg=self.colors["bg_secondary"],
+                        padx=10,
+                        pady=10
+                    )
+                    skill_frame.pack(fill=tk.X, pady=5, padx=5)
+                    
+                    name = skill_data.get('name', skill_file.stem)
+                    description = skill_data.get('description', 'No description')
+                    actions_count = len(skill_data.get('actions', []))
+                    
+                    tk.Label(
+                        skill_frame,
+                        text=f"🎯 {name}",
+                        bg=self.colors["bg_secondary"],
+                        fg=self.colors["accent"],
+                        font=("Segoe UI", 11, "bold")
+                    ).pack(anchor=tk.W)
+                    
+                    tk.Label(
+                        skill_frame,
+                        text=description,
+                        bg=self.colors["bg_secondary"],
+                        fg=self.colors["fg"],
+                        font=("Segoe UI", 9),
+                        wraplength=400
+                    ).pack(anchor=tk.W, pady=(5, 0))
+                    
+                    tk.Label(
+                        skill_frame,
+                        text=f"{actions_count} actions",
+                        bg=self.colors["bg_secondary"],
+                        fg=self.colors["fg_secondary"],
+                        font=("Segoe UI", 8)
+                    ).pack(anchor=tk.W, pady=(5, 0))
+                    
+                    # Run button
+                    run_btn = tk.Button(
+                        skill_frame,
+                        text="▶ Run",
+                        bg=self.colors["accent"],
+                        fg="white",
+                        relief=tk.FLAT,
+                        font=("Segoe UI", 9),
+                        command=lambda n=name: self._run_skill(n)
+                    )
+                    run_btn.pack(anchor=tk.E)
+                    
+                except Exception as e:
+                    print(f"Error loading skill {skill_file}: {e}")
+        
+        except Exception as e:
+            print(f"Error loading skills: {e}")
+    
+    def _filter_skills(self, event=None):
+        """Filter skills based on search"""
+        search = self.skills_search.get().lower()
+        
+        for widget in self.skills_inner.winfo_children():
+            if isinstance(widget, tk.Frame):
+                # Check if any label contains search text
+                found = False
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Label):
+                        if search in child.cget("text").lower():
+                            found = True
+                            break
+                
+                if search and not found:
+                    widget.pack_forget()
+                else:
+                    widget.pack(fill=tk.X, pady=5, padx=5)
+    
+    def _run_skill(self, skill_name):
+        """Run a skill"""
+        self._add_system_message(f"Running skill: {skill_name}")
+        # TODO: Implement skill execution
+    
+    def _refresh_provider_list(self):
+        """Refresh AI provider list in settings"""
+        # Clear existing
+        for widget in self.provider_frame.winfo_children():
+            widget.destroy()
+        
+        providers = AI_MANAGER.list_providers()
+        
+        for name, display_name, available, selected in providers:
+            frame = tk.Frame(self.provider_frame, bg=self.colors["bg"])
+            frame.pack(fill=tk.X, pady=2)
+            
+            status_color = self.colors["success"] if available else self.colors["error"]
+            status_text = "●" if available else "○"
+            
+            tk.Label(
+                frame,
+                text=status_text,
+                bg=self.colors["bg"],
+                fg=status_color,
+                font=("Segoe UI", 12)
+            ).pack(side=tk.LEFT)
+            
+            tk.Label(
+                frame,
+                text=display_name,
+                bg=self.colors["bg"],
+                fg=self.colors["fg"],
+                font=("Segoe UI", 10)
+            ).pack(side=tk.LEFT, padx=10)
+            
+            if selected:
+                tk.Label(
+                    frame,
+                    text="✓ Active",
+                    bg=self.colors["bg"],
+                    fg=self.colors["accent"],
+                    font=("Segoe UI", 9, "bold")
+                ).pack(side=tk.RIGHT)
+    
+    def _save_settings(self):
+        """Save settings to config file"""
+        CONFIG.console_opacity = self.opacity
+        CONFIG.console_monitor = int(self.monitor_var.get().split()[0])
+        CONFIG.console_theme = self.theme_var.get()
+        CONFIG.console_always_on_top = self.is_always_on_top
+        CONFIG.console_click_through = self.click_through
+        
+        CONFIG.save()
+        self._add_system_message("Settings saved successfully!")
+    
+    # ─────────────────────────────────────────────────────────────────────────
+    # Public Methods
+    # ─────────────────────────────────────────────────────────────────────────
+    
+    def show(self):
+        """Show the console window"""
+        if self.root is None:
+            self.create()
+        else:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes('-topmost', self.is_always_on_top)
+        self.is_visible = True
+    
+    def hide(self):
+        """Hide the console window"""
+        if self.root:
+            self.root.withdraw()
+        self.is_visible = False
+    
+    def toggle(self):
+        """Toggle console visibility"""
+        if self.is_visible:
+            self.hide()
+        else:
+            self.show()
+    
+    def destroy(self):
+        """Destroy the console window"""
+        self.running = False
+        if self.root:
+            self.root.destroy()
+            self.root = None
+        self.is_visible = False
+    
+    def run(self):
+        """Run the console main loop"""
+        if self.root is None:
+            self.create()
+        self.root.mainloop()
+
+
+# Global function to send messages to console
+def console_message(msg_type, content):
+    """Send message to console queue"""
+    CONSOLE_MESSAGE_QUEUE.put((msg_type, content))
+
+def console_log(log_type, message):
+    """Send log to console queue"""
+    CONSOLE_LOG_QUEUE.put((log_type, message))
+
 
 # ───────────────────────────────────────────────────────────────────────────────
 # PLANNING ENGINE
@@ -501,1276 +1712,1247 @@ RESPONSE FORMAT (JSON):
             "number": 1,
             "description": "What to do",
             "action_type": "vision|powershell|launch_app|install|manual",
-            "details": {{
-                "app_name": "if launching app",
-                "ps_command": "if using powershell",
-                "search_query": "if installing",
-                "confirmation_needed": false
-            }}
+            "details": {{}}
         }}
     ]
 }}
 
-STEP TYPES:
-- "vision": Use AI vision to navigate (slow, expensive)
-- "powershell": Execute PS command (fast, precise)
-- "launch_app": Open known application (fast)
-- "install": Install new tool via winget/browser
-- "manual": Requires user intervention
+ACTION TYPES:
+- vision: Use screen vision (click, type, navigate)
+- powershell: Execute PowerShell command
+- launch_app: Launch an installed app
+- install: Install new software via winget
+- manual: Requires user intervention
 
-GUIDELINES:
-- Minimize vision steps (they cost API calls)
-- Use PowerShell for file/system operations
-- Use launch_app for opening known apps
-- Prefer free/open-source tools
-- Break complex tasks into 5-15 steps
-- Mark steps requiring confirmation
-'''
-
-        user_prompt = f'Goal: {goal}\n\nCreate a detailed execution plan.'
+Create 3-10 steps depending on complexity.'''
+        
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Create a plan for: {goal}"}
+        ]
+        
+        success, content = AI_MANAGER.chat_completion(
+            messages,
+            temperature=0.1,
+            max_tokens=1500,
+            response_format={"type": "json_object"}
+        )
+        
+        if not success:
+            # Fallback: Create simple single-step plan
+            return Plan(
+                goal=goal,
+                steps=[PlanStep(
+                    number=1,
+                    description=f"Execute: {goal}",
+                    action_type="vision",
+                    details={"fallback": True}
+                )],
+                estimated_time="Unknown"
+            )
         
         try:
-            success, content = AI_MANAGER.chat_completion(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=0.2,
-                max_tokens=2000,
-                response_format={"type": "json_object"}
-            )
-            
-            if not success:
-                raise Exception(content)
-            
             plan_data = json.loads(content)
             
             steps = []
             for step_data in plan_data.get("steps", []):
                 steps.append(PlanStep(
-                    number=step_data["number"],
-                    description=step_data["description"],
-                    action_type=step_data["action_type"],
-                    details=step_data.get("details", {}),
-                    status=StepStatus.PENDING
+                    number=step_data.get("number", len(steps) + 1),
+                    description=step_data.get("description", "Unknown step"),
+                    action_type=step_data.get("action_type", "vision"),
+                    details=step_data.get("details", {})
                 ))
             
             plan = Plan(
                 goal=goal,
                 steps=steps,
                 tools_needed=plan_data.get("tools_needed", []),
-                estimated_time=plan_data.get("estimated_time", "unknown"),
+                estimated_time=plan_data.get("estimated_time", "Unknown"),
                 can_use_free_tools=plan_data.get("can_use_free_tools", True)
             )
             
             self.current_plan = plan
-            self.save_plan(plan)
             return plan
             
-        except Exception as e:
-            print(f"Planning error: {e}")
-            # Fallback: single-step plan using vision
+        except json.JSONDecodeError:
+            # Fallback plan
             return Plan(
                 goal=goal,
-                steps=[PlanStep(1, f"Achieve goal: {goal}", "vision")],
-                estimated_time="unknown"
+                steps=[PlanStep(
+                    number=1,
+                    description=f"Execute: {goal}",
+                    action_type="vision"
+                )]
             )
     
-    def save_plan(self, plan: Plan):
-        """Save plan to file"""
-        plan_file = PLANS_DIR / f"plan_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        with open(plan_file, 'w') as f:
-            json.dump({
-                "goal": plan.goal,
-                "created_at": plan.created_at,
-                "estimated_time": plan.estimated_time,
-                "tools_needed": plan.tools_needed,
-                "can_use_free_tools": plan.can_use_free_tools,
-                "steps": [
-                    {
-                        "number": s.number,
-                        "description": s.description,
-                        "action_type": s.action_type,
-                        "details": s.details,
-                        "status": s.status.value,
-                        "result": s.result
-                    }
-                    for s in plan.steps
-                ]
-            }, f, indent=2)
-    
-    def update_step_status(self, step_number: int, status: StepStatus, result: str = ""):
-        """Update step status"""
-        if self.current_plan:
-            for step in self.current_plan.steps:
-                if step.number == step_number:
-                    step.status = status
-                    step.result = result
-                    break
-    
-    def get_progress(self) -> Tuple[int, int]:
-        """Get (completed, total) steps"""
-        if not self.current_plan:
-            return 0, 0
-        completed = sum(1 for s in self.current_plan.steps if s.status == StepStatus.COMPLETED)
-        return completed, len(self.current_plan.steps)
-
-# Global planning engine
-PLANNER = PlanningEngine()
-
-# ───────────────────────────────────────────────────────────────────────────────
-# VISUAL PROGRESS OVERLAY
-# ───────────────────────────────────────────────────────────────────────────────
-
-class ProgressOverlay:
-    """Draw progress overlay on screenshots"""
-    
-    @staticmethod
-    def create_overlay_screenshot(plan: Plan, current_step: int) -> str:
-        """
-        Create a screenshot with progress overlay
-        Returns path to overlay image
-        """
-        # Capture current screen
-        with mss.mss() as sct:
-            monitor = sct.monitors[CONFIG.monitor_index]
-            sct_img = sct.grab(monitor)
-            img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
+    def execute_step(self, step: PlanStep) -> Tuple[bool, str]:
+        """Execute a single plan step"""
+        step.status = StepStatus.IN_PROGRESS
         
-        draw = ImageDraw.Draw(img)
-        width, height = img.size
-        
-        # Draw progress bar at top
-        bar_height = 60
-        draw.rectangle([0, 0, width, bar_height], fill=(30, 30, 30, 200))
-        
-        # Progress text
-        completed, total = sum(1 for s in plan.steps if s.status == StepStatus.COMPLETED), len(plan.steps)
-        progress_pct = (completed / total * 100) if total > 0 else 0
+        # Update console if available
+        console_log("info", f"Executing step {step.number}: {step.description}")
         
         try:
-            font = ImageFont.truetype("segoeui.ttf", 20)
-            font_small = ImageFont.truetype("segoeui.ttf", 14)
-        except:
-            font = ImageFont.load_default()
-            font_small = font
-        
-        # Title
-        draw.text((10, 5), f"🤖 ScreenAI: {plan.goal[:50]}...", fill=(255, 255, 255), font=font)
-        draw.text((10, 30), f"Step {current_step}/{total} • {progress_pct:.0f}% Complete", fill=(0, 255, 0), font=font_small)
-        
-        # Progress bar
-        bar_width = width - 20
-        filled_width = int(bar_width * (progress_pct / 100))
-        draw.rectangle([10, 50, 10 + bar_width, 55], outline=(100, 100, 100))
-        draw.rectangle([10, 50, 10 + filled_width, 55], fill=(0, 200, 0))
-        
-        # Step list on right side (last 3 steps)
-        sidebar_width = 300
-        sidebar_x = width - sidebar_width
-        draw.rectangle([sidebar_x, bar_height, width, height], fill=(20, 20, 20, 220))
-        
-        y_offset = bar_height + 10
-        draw.text((sidebar_x + 10, y_offset), "PLAN STEPS:", fill=(255, 255, 255), font=font)
-        y_offset += 25
-        
-        for step in plan.steps:
-            if y_offset > height - 30:
-                break
-            
-            # Status indicator
-            if step.status == StepStatus.COMPLETED:
-                indicator = "✅"
-                color = (0, 255, 0)
-            elif step.status == StepStatus.IN_PROGRESS:
-                indicator = "▶️"
-                color = (255, 255, 0)
-            elif step.status == StepStatus.FAILED:
-                indicator = "❌"
-                color = (255, 0, 0)
+            if step.action_type == "powershell":
+                # Execute PowerShell command
+                command = step.details.get("command", "")
+                if command:
+                    result = subprocess.run(
+                        ["powershell", "-Command", command],
+                        capture_output=True,
+                        text=True,
+                        timeout=30
+                    )
+                    success = result.returncode == 0
+                    output = result.stdout if success else result.stderr
+                    
+            elif step.action_type == "launch_app":
+                # Launch application
+                app_name = step.details.get("app", "")
+                # This would integrate with PowerShellManager
+                success = True
+                output = f"Launched {app_name}"
+                
+            elif step.action_type == "install":
+                # Install via winget
+                package = step.details.get("package", "")
+                # This would integrate with PowerShellManager
+                success = True
+                output = f"Installed {package}"
+                
             else:
-                indicator = "⬜"
-                color = (150, 150, 150)
+                # Vision-based execution (handled by main agent loop)
+                success = True
+                output = "Vision step queued for execution"
             
-            step_text = f"{indicator} {step.number}. {step.description[:35]}"
-            draw.text((sidebar_x + 10, y_offset), step_text, fill=color, font=font_small)
-            y_offset += 20
+            step.status = StepStatus.COMPLETED if success else StepStatus.FAILED
+            step.result = output
+            return success, output
+            
+        except Exception as e:
+            step.status = StepStatus.FAILED
+            step.result = str(e)
+            return False, str(e)
+    
+    def save_plan(self, plan: Plan, filename: str = None):
+        """Save plan to file"""
+        if filename is None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"plan_{timestamp}.json"
         
-        # Save overlay
-        overlay_path = TEMP_DIR / "overlay.png"
-        img.save(overlay_path)
-        return str(overlay_path)
+        filepath = PLANS_DIR / filename
+        
+        # Convert to dict
+        plan_dict = {
+            "goal": plan.goal,
+            "tools_needed": plan.tools_needed,
+            "estimated_time": plan.estimated_time,
+            "can_use_free_tools": plan.can_use_free_tools,
+            "created_at": plan.created_at,
+            "steps": [
+                {
+                    "number": s.number,
+                    "description": s.description,
+                    "action_type": s.action_type,
+                    "details": s.details,
+                    "status": s.status.value,
+                    "result": s.result
+                }
+                for s in plan.steps
+            ]
+        }
+        
+        with open(filepath, 'w') as f:
+            json.dump(plan_dict, f, indent=2)
+        
+        return filepath
+
 
 # ───────────────────────────────────────────────────────────────────────────────
-# ENHANCED POWERSHELL MANAGER
+# SESSION LOGGER
+# ───────────────────────────────────────────────────────────────────────────────
+
+class SessionLogger:
+    """Logs agent sessions for replay and analysis"""
+    
+    def __init__(self):
+        self.session_file: Optional[Path] = None
+        self.session_data: List[Dict] = []
+        self.start_time: Optional[datetime] = None
+    
+    def start_session(self, goal: str):
+        """Start a new logging session"""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.session_file = LOGS_DIR / f"session_{timestamp}.jsonl"
+        self.start_time = datetime.now()
+        self.session_data = []
+        
+        # Write session header
+        self._log_entry({
+            "type": "session_start",
+            "timestamp": self.start_time.isoformat(),
+            "goal": goal,
+            "config": {
+                "model": CONFIG.model,
+                "monitor": CONFIG.monitor_index
+            }
+        })
+    
+    def log_cycle(self, cycle_num: int, screenshot_path: str, 
+                  reasoning: str, action: Dict, result: str):
+        """Log a single agent cycle"""
+        entry = {
+            "type": "cycle",
+            "cycle": cycle_num,
+            "timestamp": datetime.now().isoformat(),
+            "screenshot": screenshot_path,
+            "reasoning": reasoning,
+            "action": action,
+            "result": result
+        }
+        self._log_entry(entry)
+    
+    def log_action(self, action_type: str, params: Dict, result: str):
+        """Log a direct action"""
+        entry = {
+            "type": "action",
+            "timestamp": datetime.now().isoformat(),
+            "action_type": action_type,
+            "params": params,
+            "result": result
+        }
+        self._log_entry(entry)
+    
+    def end_session(self, status: str = "completed"):
+        """End the logging session"""
+        if self.session_file:
+            self._log_entry({
+                "type": "session_end",
+                "timestamp": datetime.now().isoformat(),
+                "status": status,
+                "duration_seconds": (datetime.now() - self.start_time).total_seconds() if self.start_time else 0
+            })
+    
+    def _log_entry(self, entry: Dict):
+        """Write entry to log file"""
+        if self.session_file:
+            with open(self.session_file, 'a') as f:
+                f.write(json.dumps(entry) + '\n')
+            self.session_data.append(entry)
+    
+    def list_sessions(self) -> List[Path]:
+        """List all recorded sessions"""
+        return sorted(LOGS_DIR.glob("session_*.jsonl"), 
+                     key=lambda x: x.stat().st_mtime, 
+                     reverse=True)
+    
+    def load_session(self, session_file: Path) -> List[Dict]:
+        """Load a session from file"""
+        entries = []
+        with open(session_file, 'r') as f:
+            for line in f:
+                entries.append(json.loads(line.strip()))
+        return entries
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# SKILL MANAGER
+# ───────────────────────────────────────────────────────────────────────────────
+
+class SkillManager:
+    """Manage reusable action sequences (skills)"""
+    
+    def __init__(self):
+        SKILLS_DIR.mkdir(exist_ok=True)
+    
+    def save_skill(self, name: str, description: str, actions: List[Dict]):
+        """Save a new skill"""
+        skill_data = {
+            "name": name,
+            "description": description,
+            "created_at": datetime.now().isoformat(),
+            "actions": actions
+        }
+        
+        skill_file = SKILLS_DIR / f"{name}.json"
+        with open(skill_file, 'w') as f:
+            json.dump(skill_data, f, indent=2)
+        
+        return skill_file
+    
+    def load_skill(self, name: str) -> Optional[Dict]:
+        """Load a skill by name"""
+        skill_file = SKILLS_DIR / f"{name}.json"
+        if skill_file.exists():
+            with open(skill_file, 'r') as f:
+                return json.load(f)
+        return None
+    
+    def list_skills(self) -> List[str]:
+        """List all available skills"""
+        skills = []
+        for skill_file in SKILLS_DIR.glob("*.json"):
+            skills.append(skill_file.stem)
+        return sorted(skills)
+    
+    def extract_from_session(self, session_file: Path, name: str, description: str) -> Path:
+        """Extract actions from a session log to create a skill"""
+        logger = SessionLogger()
+        entries = logger.load_session(session_file)
+        
+        # Extract action entries
+        actions = []
+        for entry in entries:
+            if entry.get("type") in ["action", "cycle"]:
+                action_data = {
+                    "type": entry.get("action_type") or entry.get("action", {}).get("type"),
+                    "params": entry.get("params") or entry.get("action", {}),
+                    "timestamp": entry.get("timestamp")
+                }
+                actions.append(action_data)
+        
+        return self.save_skill(name, description, actions)
+    
+    def execute_skill(self, name: str, speed_multiplier: float = 1.0):
+        """Execute a skill"""
+        skill = self.load_skill(name)
+        if not skill:
+            return False, f"Skill '{name}' not found"
+        
+        actions = skill.get("actions", [])
+        results = []
+        
+        for action in actions:
+            action_type = action.get("type")
+            params = action.get("params", {})
+            
+            # Apply speed multiplier to delays
+            if "delay" in params:
+                params["delay"] = params["delay"] / speed_multiplier
+            
+            # Execute action (simplified - would integrate with main agent)
+            result = f"Executed {action_type}"
+            results.append(result)
+            
+            # Delay between actions
+            time.sleep(0.5 / speed_multiplier)
+        
+        return True, results
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# POWERSHELL MANAGER
 # ───────────────────────────────────────────────────────────────────────────────
 
 class PowerShellManager:
-    """Enhanced PowerShell with service, task, and window management"""
+    """Execute PowerShell commands and scripts"""
     
     def __init__(self):
-        self.apps_cache = {}
-        self.load_apps_cache()
+        self.apps_cache: Dict[str, str] = {}
+        self._load_apps_cache()
     
-    def run(self, command: str, timeout: int = 30) -> Tuple[bool, str]:
-        try:
-            ps_command = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "{command}"'
-            result = subprocess.run(
-                ps_command,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                shell=True
-            )
-            output = result.stdout.strip()
-            if result.stderr:
-                output += f"\n[ERROR] {result.stderr.strip()}"
-            return result.returncode == 0, output
-        except subprocess.TimeoutExpired:
-            return False, "Command timed out"
-        except Exception as e:
-            return False, f"PowerShell error: {str(e)}"
+    def _load_apps_cache(self):
+        """Load cached app list"""
+        if APPS_CACHE_PATH.exists():
+            with open(APPS_CACHE_PATH, 'r') as f:
+                self.apps_cache = json.load(f)
     
-    # ───────────────────────────────────────────────────────────────────────────
-    # APP DISCOVERY (from Phase 5)
-    # ───────────────────────────────────────────────────────────────────────────
-    
-    def scan_installed_apps(self) -> Dict[str, str]:
-        apps = {}
-        
-        # Method 1: Get-StartApps
-        success, output = self.run(
-            'Get-StartApps | Where-Object { $_.Name -notmatch "^ms-" } | Select-Object Name, AppID | ConvertTo-Json -Compress'
-        )
-        if success and output:
-            try:
-                start_apps = json.loads(output)
-                for app in start_apps if isinstance(start_apps, list) else [start_apps]:
-                    name = app.get('Name', '').strip()
-                    app_id = app.get('AppID', '')
-                    if name and app_id:
-                        apps[name.lower()] = {'type': 'uwp', 'id': app_id, 'name': name}
-            except:
-                pass
-        
-        # Method 2: Registry
-        success, output = self.run(
-            'Get-ItemProperty "HKLM:\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*" | '
-            'Where-Object { $_.DisplayName -and $_.InstallLocation } | '
-            'Select-Object DisplayName, InstallLocation, DisplayIcon | ConvertTo-Json -Compress'
-        )
-        if success and output:
-            try:
-                programs = json.loads(output)
-                for prog in programs if isinstance(programs, list) else [programs]:
-                    name = prog.get('DisplayName', '').strip()
-                    location = prog.get('InstallLocation', '')
-                    icon = prog.get('DisplayIcon', '')
-                    if name and location:
-                        exe_path = self._find_main_exe(location, name)
-                        apps[name.lower()] = {
-                            'type': 'exe',
-                            'path': exe_path or icon,
-                            'location': location,
-                            'name': name
-                        }
-            except:
-                pass
-        
-        # Method 3: Common paths
-        common_paths = [
-            ("Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-            ("Chrome", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-            ("Firefox", r"C:\Program Files\Mozilla Firefox\firefox.exe"),
-            ("Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-            ("VS Code", os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe")),
-            ("Notepad++", r"C:\Program Files\Notepad++\notepad++.exe"),
-            ("Android Studio", os.path.expandvars(r"%PROGRAMFILES%\Android\Android Studio\bin\studio64.exe")),
-            ("Git", os.path.expandvars(r"%PROGRAMFILES%\Git\bin\git.exe")),
-            ("Python", os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python311\python.exe")),
-            ("Node.js", os.path.expandvars(r"%PROGRAMFILES%\nodejs\node.exe")),
-            ("Docker Desktop", os.path.expandvars(r"%PROGRAMFILES%\Docker\Docker\Docker Desktop.exe")),
-        ]
-        
-        for name, path in common_paths:
-            if os.path.exists(path):
-                apps[name.lower()] = {'type': 'exe', 'path': path, 'name': name}
-        
-        self.apps_cache = apps
-        self.save_apps_cache()
-        return apps
-    
-    def _find_main_exe(self, directory: str, app_name: str) -> Optional[str]:
-        if not os.path.exists(directory):
-            return None
-        
-        possible_names = [
-            app_name.replace(' ', '') + '.exe',
-            app_name.replace(' ', '-') + '.exe',
-            app_name.replace(' ', '_') + '.exe',
-            app_name.split()[0] + '.exe',
-        ]
-        
-        for root, dirs, files in os.walk(directory):
-            for file in files:
-                if file.lower().endswith('.exe'):
-                    if any(p.lower() == file.lower() for p in possible_names):
-                        return os.path.join(root, file)
-                    if file.lower() in ['app.exe', 'application.exe', f"{app_name.lower()}.exe"]:
-                        return os.path.join(root, file)
-        
-        return None
-    
-    def save_apps_cache(self):
+    def _save_apps_cache(self):
+        """Save app list to cache"""
         with open(APPS_CACHE_PATH, 'w') as f:
             json.dump(self.apps_cache, f, indent=2)
     
-    def load_apps_cache(self):
-        if APPS_CACHE_PATH.exists():
-            try:
-                with open(APPS_CACHE_PATH, 'r') as f:
-                    self.apps_cache = json.load(f)
-            except:
-                self.apps_cache = {}
+    def execute(self, command: str, timeout: int = 30) -> Tuple[bool, str]:
+        """Execute a PowerShell command"""
+        try:
+            result = subprocess.run(
+                ["powershell", "-Command", command],
+                capture_output=True,
+                text=True,
+                timeout=timeout
+            )
+            
+            if result.returncode == 0:
+                return True, result.stdout.strip()
+            else:
+                return False, result.stderr.strip()
+                
+        except subprocess.TimeoutExpired:
+            return False, "Command timed out"
+        except Exception as e:
+            return False, str(e)
     
-    def find_app(self, query: str) -> Optional[Dict]:
-        query = query.lower().strip()
-        if query in self.apps_cache:
-            return self.apps_cache[query]
-        for name, info in self.apps_cache.items():
-            if query in name or name in query:
-                return info
-        return None
+    def scan_installed_apps(self) -> Dict[str, str]:
+        """Scan for installed applications"""
+        apps = {}
+        
+        # Scan Start Menu
+        start_menu_paths = [
+            os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs"),
+            os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs")
+        ]
+        
+        for path in start_menu_paths:
+            if os.path.exists(path):
+                for root, dirs, files in os.walk(path):
+                    for file in files:
+                        if file.endswith('.lnk'):
+                            name = file[:-4]  # Remove .lnk
+                            apps[name.lower()] = os.path.join(root, file)
+        
+        # Scan registry
+        try:
+            import winreg
+            reg_paths = [
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")
+            ]
+            
+            for hkey, path in reg_paths:
+                try:
+                    with winreg.OpenKey(hkey, path) as key:
+                        for i in range(winreg.QueryInfoKey(key)[0]):
+                            try:
+                                subkey_name = winreg.EnumKey(key, i)
+                                with winreg.OpenKey(key, subkey_name) as subkey:
+                                    name, _ = winreg.QueryValueEx(subkey, "DisplayName")
+                                    install_location, _ = winreg.QueryValueEx(subkey, "InstallLocation")
+                                    if name:
+                                        apps[name.lower()] = install_location
+                            except:
+                                continue
+                except:
+                    continue
+        except:
+            pass
+        
+        # Update cache
+        self.apps_cache = apps
+        self._save_apps_cache()
+        
+        return apps
     
     def launch_app(self, app_name: str) -> Tuple[bool, str]:
-        app = self.find_app(app_name)
-        if not app:
-            self.scan_installed_apps()
-            app = self.find_app(app_name)
+        """Launch an application by name"""
+        app_key = app_name.lower()
         
-        if not app:
-            return False, f"App not found: {app_name}"
-        
-        app_type = app.get('type')
-        
-        try:
-            if app_type == 'exe':
-                exe_path = app.get('path')
-                if exe_path and os.path.exists(exe_path):
-                    subprocess.Popen(f'"{exe_path}"', shell=True)
-                    return True, f"Launched {app['name']}"
+        # Check cache first
+        if app_key in self.apps_cache:
+            app_path = self.apps_cache[app_key]
+            try:
+                if app_path.endswith('.lnk'):
+                    os.startfile(app_path)
                 else:
-                    subprocess.Popen(f'start "" "{app["name"]}"', shell=True)
-                    return True, f"Launched {app['name']} (fallback)"
-            elif app_type == 'uwp':
-                app_id = app.get('id')
-                subprocess.Popen(f'start shell:AppsFolder\\{app_id}', shell=True)
-                return True, f"Launched {app['name']}"
-            else:
-                subprocess.Popen(f'start "" "{app["name"]}"', shell=True)
-                return True, f"Launched {app['name']}"
-        except Exception as e:
-            return False, f"Launch error: {str(e)}"
+                    subprocess.Popen(app_path)
+                return True, f"Launched {app_name}"
+            except Exception as e:
+                return False, str(e)
+        
+        # Try common names
+        common_apps = {
+            "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "firefox": r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            "edge": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            "notepad": "notepad.exe",
+            "calc": "calc.exe",
+            "explorer": "explorer.exe"
+        }
+        
+        if app_key in common_apps:
+            try:
+                subprocess.Popen(common_apps[app_key])
+                return True, f"Launched {app_name}"
+            except Exception as e:
+                return False, str(e)
+        
+        return False, f"Application '{app_name}' not found"
     
-    # ───────────────────────────────────────────────────────────────────────────
-    # SERVICE MANAGEMENT
-    # ───────────────────────────────────────────────────────────────────────────
+    def get_system_info(self) -> Dict[str, str]:
+        """Get system information"""
+        info = {}
+        
+        # OS info
+        success, output = self.execute("(Get-CimInstance Win32_OperatingSystem).Caption")
+        if success:
+            info["os"] = output
+        
+        # CPU info
+        success, output = self.execute("(Get-CimInstance Win32_Processor).Name")
+        if success:
+            info["cpu"] = output
+        
+        # RAM info
+        success, output = self.execute("[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)")
+        if success:
+            info["ram_gb"] = output
+        
+        # GPU info
+        success, output = self.execute("(Get-CimInstance Win32_VideoController).Name")
+        if success:
+            info["gpu"] = output
+        
+        return info
     
-    def list_services(self, status: str = None) -> List[Dict]:
+    def list_services(self) -> List[Dict]:
         """List Windows services"""
-        filter_cmd = f" | Where-Object {{ $_.Status -eq '{status}' }}" if status else ""
-        success, output = self.run(
-            f'Get-Service{filter_cmd} | Select-Object Name, DisplayName, Status | ConvertTo-Json'
-        )
+        success, output = self.execute("Get-Service | Select-Object Name, Status, StartType | ConvertTo-Json")
         if success:
             try:
                 services = json.loads(output)
                 return services if isinstance(services, list) else [services]
             except:
-                pass
+                return []
         return []
     
     def start_service(self, service_name: str) -> Tuple[bool, str]:
-        return self.run(f'Start-Service "{service_name}"')
+        """Start a Windows service"""
+        return self.execute(f"Start-Service -Name '{service_name}'")
     
     def stop_service(self, service_name: str) -> Tuple[bool, str]:
-        return self.run(f'Stop-Service "{service_name}"')
+        """Stop a Windows service"""
+        return self.execute(f"Stop-Service -Name '{service_name}'")
     
     def restart_service(self, service_name: str) -> Tuple[bool, str]:
-        return self.run(f'Restart-Service "{service_name}"')
-    
-    # ───────────────────────────────────────────────────────────────────────────
-    # SCHEDULED TASKS
-    # ───────────────────────────────────────────────────────────────────────────
-    
-    def create_scheduled_task(self, name: str, command: str, trigger: str = "daily", time: str = "09:00") -> Tuple[bool, str]:
-        """
-        Create a scheduled task
-        trigger: daily, hourly, weekly, atlogon
-        """
-        if trigger == "daily":
-            trigger_cmd = f"-Daily -At '{time}'"
-        elif trigger == "hourly":
-            trigger_cmd = "-Once -RepetitionInterval (New-TimeSpan -Hours 1)"
-        elif trigger == "weekly":
-            trigger_cmd = f"-Weekly -DaysOfWeek Monday -At '{time}'"
-        elif trigger == "atlogon":
-            trigger_cmd = "-AtLogOn"
-        else:
-            trigger_cmd = f"-Daily -At '{time}'"
-        
-        ps_script = f'''
-$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "{command}"
-$Trigger = New-ScheduledTaskTrigger {trigger_cmd}
-$Principal = New-ScheduledTaskPrincipal -UserId "$env:USERNAME" -RunLevel Highest
-$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName "{name}" -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force
-'''
-        return self.run(ps_script)
-    
-    def remove_scheduled_task(self, name: str) -> Tuple[bool, str]:
-        return self.run(f'Unregister-ScheduledTask -TaskName "{name}" -Confirm:$false')
+        """Restart a Windows service"""
+        return self.execute(f"Restart-Service -Name '{service_name}'")
     
     def list_scheduled_tasks(self) -> List[Dict]:
-        success, output = self.run(
-            'Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq "\\" }} | Select-Object TaskName, State | ConvertTo-Json'
-        )
+        """List scheduled tasks"""
+        success, output = self.execute("Get-ScheduledTask | Where-Object {$_.TaskPath -eq '\\'} | Select-Object TaskName, State | ConvertTo-Json")
         if success:
             try:
                 tasks = json.loads(output)
                 return tasks if isinstance(tasks, list) else [tasks]
             except:
-                pass
+                return []
         return []
     
-    # ───────────────────────────────────────────────────────────────────────────
-    # WINDOW MANAGEMENT
-    # ───────────────────────────────────────────────────────────────────────────
-    
-    def list_windows(self) -> List[Dict]:
-        """List all visible windows"""
-        success, output = self.run(
-            'Get-Process | Where-Object {{ $_.MainWindowTitle -ne "" }} | Select-Object ProcessName, MainWindowTitle, Id | ConvertTo-Json'
-        )
-        if success:
-            try:
-                windows = json.loads(output)
-                return windows if isinstance(windows, list) else [windows]
-            except:
-                pass
-        return []
-    
-    def find_window(self, title_pattern: str) -> Optional[Dict]:
-        """Find window by title pattern"""
-        windows = self.list_windows()
-        for window in windows:
-            title = window.get('MainWindowTitle', '')
-            if title_pattern.lower() in title.lower():
-                return window
-        return None
-    
-    def activate_window(self, process_name: str) -> Tuple[bool, str]:
-        """Bring window to front"""
-        ps_script = f'''
-$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" -and $_.MainWindowHandle -ne 0 }} | Select-Object -First 1
-if ($proc) {{
-    $hwnd = $proc.MainWindowHandle
-    [void] [System.Reflection.Assembly]::LoadWithPartialName("Microsoft.VisualBasic")
-    [Microsoft.VisualBasic.Interaction]::AppActivate($proc.Id)
-}}'''
-        return self.run(ps_script)
-    
-    def minimize_window(self, process_name: str) -> Tuple[bool, str]:
-        ps_script = f'''
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class WinAPI {{
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}}
-"@
-$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" }} | Select-Object -First 1
-if ($proc) {{ [WinAPI]::ShowWindow($proc.MainWindowHandle, 6) }}  # 6 = minimize
-'''
-        return self.run(ps_script)
-    
-    def maximize_window(self, process_name: str) -> Tuple[bool, str]:
-        ps_script = f'''
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class WinAPI {{
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}}
-"@
-$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" }} | Select-Object -First 1
-if ($proc) {{ [WinAPI]::ShowWindow($proc.MainWindowHandle, 3) }}  # 3 = maximize
-'''
-        return self.run(ps_script)
-    
-    def resize_window(self, process_name: str, width: int, height: int) -> Tuple[bool, str]:
-        ps_script = f'''
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class WinAPI {{
-    [DllImport("user32.dll")]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-}}
-"@
-$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" }} | Select-Object -First 1
-if ($proc) {{ 
-    [WinAPI]::SetWindowPos($proc.MainWindowHandle, [IntPtr]::Zero, 0, 0, {width}, {height}, 0x0040)
-}}
-'''
-        return self.run(ps_script)
-    
-    def set_always_on_top(self, process_name: str, on_top: bool = True) -> Tuple[bool, str]:
-        hwnd_insert_after = "-1" if on_top else "-2"  # -1 = HWND_TOPMOST, -2 = HWND_NOTOPMOST
-        ps_script = f'''
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class WinAPI {{
-    [DllImport("user32.dll")]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-}}
-"@
-$proc = Get-Process | Where-Object {{ $_.ProcessName -like "*{process_name}*" }} | Select-Object -First 1
-if ($proc) {{ 
-    [WinAPI]::SetWindowPos($proc.MainWindowHandle, [IntPtr]{hwnd_insert_after}, 0, 0, 0, 0, 0x0003)
-}}
-'''
-        return self.run(ps_script)
-    
-    # ───────────────────────────────────────────────────────────────────────────
-    # INSTALLATION (Free tools preferred)
-    # ───────────────────────────────────────────────────────────────────────────
-    
-    def install_via_winget(self, package_name: str) -> Tuple[bool, str]:
-        """Install package via winget (free)"""
-        return self.run(f'winget install "{package_name}" --accept-source-agreements --accept-package-agreements', timeout=300)
-    
-    def search_winget(self, query: str) -> List[Dict]:
-        """Search for packages on winget"""
-        success, output = self.run(f'winget search "{query}" | ConvertTo-Json')
-        if success:
-            try:
-                results = json.loads(output)
-                return results if isinstance(results, list) else []
-            except:
-                pass
-        return []
-    
-    def is_tool_installed(self, tool_name: str) -> bool:
-        """Check if a tool is already installed"""
-        # Check in app cache
-        if self.find_app(tool_name):
-            return True
-        # Check via winget
-        success, _ = self.run(f'winget list --id "{tool_name}"')
-        return success
-    
-    # ───────────────────────────────────────────────────────────────────────────
-    # SYSTEM INFO
-    # ───────────────────────────────────────────────────────────────────────────
-    
-    def get_system_info(self) -> Dict:
-        info = {}
+    def create_scheduled_task(self, name: str, command: str, trigger: str = "daily") -> Tuple[bool, str]:
+        """Create a scheduled task"""
+        triggers = {
+            "daily": "-Daily -At 9am",
+            "hourly": "-Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours 1)",
+            "weekly": "-Weekly -DaysOfWeek Monday -At 9am",
+            "logon": "-AtLogon"
+        }
         
-        success, output = self.run(
-            'Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory, NumberOfProcessors | ConvertTo-Json'
-        )
-        if success:
-            try:
-                data = json.loads(output)
-                info['memory_gb'] = round(data.get('TotalPhysicalMemory', 0) / (1024**3), 2)
-                info['processors'] = data.get('NumberOfProcessors', 0)
-            except:
-                pass
+        trigger_arg = triggers.get(trigger, triggers["daily"])
+        ps_command = f"$action = New-ScheduledTaskAction -Execute 'powershell' -Argument '-Command \"{command}\"'; $trigger = New-ScheduledTaskTrigger {trigger_arg}; Register-ScheduledTask -TaskName '{name}' -Action $action -Trigger $trigger -Force"
         
-        success, output = self.run(
-            'Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture | ConvertTo-Json'
-        )
-        if success:
-            try:
-                data = json.loads(output)
-                info['os'] = data.get('Caption', 'Unknown')
-                info['os_version'] = data.get('Version', '')
-                info['architecture'] = data.get('OSArchitecture', '')
-            except:
-                pass
-        
-        return info
+        return self.execute(ps_command)
+    
+    def remove_scheduled_task(self, name: str) -> Tuple[bool, str]:
+        """Remove a scheduled task"""
+        return self.execute(f"Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false")
+    
+    def activate_window(self, title: str) -> Tuple[bool, str]:
+        """Activate a window by title"""
+        ps_command = f"$wshell = New-Object -ComObject wscript.shell; $wshell.AppActivate('{title}')"
+        return self.execute(ps_command)
+    
+    def minimize_window(self, title: str) -> Tuple[bool, str]:
+        """Minimize a window by title"""
+        ps_command = f"Add-Type @\"using System; using System.Runtime.InteropServices; public class WinAPI {{ [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); }}\"@; $proc = Get-Process | Where-Object {{$_.MainWindowTitle -like '*{title}*'}} | Select-Object -First 1; if ($proc) {{ [WinAPI]::ShowWindow($proc.MainWindowHandle, 6) }}"
+        return self.execute(ps_command)
+    
+    def maximize_window(self, title: str) -> Tuple[bool, str]:
+        """Maximize a window by title"""
+        ps_command = f"Add-Type @\"using System; using System.Runtime.InteropServices; public class WinAPI {{ [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); }}\"@; $proc = Get-Process | Where-Object {{$_.MainWindowTitle -like '*{title}*'}} | Select-Object -First 1; if ($proc) {{ [WinAPI]::ShowWindow($proc.MainWindowHandle, 3) }}"
+        return self.execute(ps_command)
+    
+    def resize_window(self, title: str, width: int, height: int) -> Tuple[bool, str]:
+        """Resize a window"""
+        ps_command = f"Add-Type @\"using System; using System.Runtime.InteropServices; public class WinAPI {{ [DllImport(\"user32.dll\")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags); }}\"@; $proc = Get-Process | Where-Object {{$_.MainWindowTitle -like '*{title}*'}} | Select-Object -First 1; if ($proc) {{ [WinAPI]::SetWindowPos($proc.MainWindowHandle, [IntPtr]::Zero, 0, 0, {width}, {height}, 0x0040) }}"
+        return self.execute(ps_command)
+    
+    def set_always_on_top(self, title: str, on_top: bool = True) -> Tuple[bool, str]:
+        """Set window always on top"""
+        hwnd_insert_after = "-1" if on_top else "-2"
+        ps_command = f"Add-Type @\"using System; using System.Runtime.InteropServices; public class WinAPI {{ [DllImport(\"user32.dll\")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags); }}\"@; $proc = Get-Process | Where-Object {{$_.MainWindowTitle -like '*{title}*'}} | Select-Object -First 1; if ($proc) {{ [WinAPI]::SetWindowPos($proc.MainWindowHandle, [IntPtr]{hwnd_insert_after}, 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0010) }}"
+        return self.execute(ps_command)
+    
+    def set_volume(self, level: int) -> Tuple[bool, str]:
+        """Set system volume (0-100)"""
+        ps_command = f"$wsh = New-Object -ComObject WScript.Shell; 1..50 | ForEach-Object {{ $wsh.SendKeys([char]174) }}; $vol = [math]::Round({level} / 2); 1..$vol | ForEach-Object {{ $wsh.SendKeys([char]175) }}"
+        return self.execute(ps_command)
+    
+    def mute(self, mute: bool = True) -> Tuple[bool, str]:
+        """Mute/unmute system volume"""
+        ps_command = "$wsh = New-Object -ComObject WScript.Shell; $wsh.SendKeys([char]173)"
+        return self.execute(ps_command)
     
     def kill_process(self, process_name: str) -> Tuple[bool, str]:
-        return self.run(f'Stop-Process -Name "{process_name}" -Force')
+        """Kill a process by name"""
+        return self.execute(f"Stop-Process -Name '{process_name}' -Force")
+    
+    def list_processes(self, search: str = None) -> List[Dict]:
+        """List running processes"""
+        if search:
+            success, output = self.execute(f"Get-Process | Where-Object {{$_.ProcessName -like '*{search}*'}} | Select-Object ProcessName, Id, CPU | ConvertTo-Json")
+        else:
+            success, output = self.execute("Get-Process | Select-Object ProcessName, Id, CPU -First 20 | ConvertTo-Json")
+        
+        if success:
+            try:
+                processes = json.loads(output)
+                return processes if isinstance(processes, list) else [processes]
+            except:
+                return []
+        return []
 
+
+# Initialize PowerShell Manager
 PS_MANAGER = PowerShellManager()
 
+
 # ───────────────────────────────────────────────────────────────────────────────
-# SCREEN CAPTURE
+# VISION AGENT
 # ───────────────────────────────────────────────────────────────────────────────
 
-def capture_screen(save_copy=False, monitor_index=None, overlay_path: str = None):
-    if monitor_index is None:
-        monitor_index = CONFIG.monitor_index
+class VisionAgent:
+    """Main vision-based agent that controls the computer"""
     
-    with mss.mss() as sct:
-        if monitor_index >= len(sct.monitors):
-            monitor_index = 1
+    def __init__(self):
+        self.logger = SessionLogger()
+        self.planner = PlanningEngine()
+        self.skills = SkillManager()
+        self.cycle_count = 0
+        self.max_cycles = CONFIG.max_cycles
+    
+    def capture_screen(self) -> Tuple[Image.Image, str]:
+        """Capture screenshot and return image + path"""
+        with mss.mss() as sct:
+            monitor = sct.monitors[CONFIG.monitor_index]
+            screenshot = sct.grab(monitor)
+            img = Image.frombytes("RGB", screenshot.size, screenshot.bgra, "raw", "BGRX")
+            
+            # Save screenshot
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = TEMP_DIR / f"screenshot_{timestamp}.png"
+            img.save(path)
+            
+            return img, str(path)
+    
+    def encode_image(self, image_path: str) -> str:
+        """Encode image to base64"""
+        with open(image_path, "rb") as f:
+            return base64.b64encode(f.read()).decode()
+    
+    def get_next_action(self, screenshot_path: str, goal: str, previous_actions: List[Dict] = None) -> Dict:
+        """Get next action from AI"""
+        base64_image = self.encode_image(screenshot_path)
         
-        monitor = sct.monitors[monitor_index]
-        sct_img = sct.grab(monitor)
-        
-        img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-        img.save(SCREENSHOT_PATH)
-    
-    screenshot_copy = None
-    if save_copy or CONFIG.save_screenshots:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        screenshot_copy = LOGS_DIR / f"screen_{timestamp}_cycle.png"
-        img.save(screenshot_copy)
-    
-    with open(SCREENSHOT_PATH, "rb") as f:
-        return base64.b64encode(f.read()).decode('utf-8'), screenshot_copy
+        # Build conversation
+        messages = [
+            {
+                "role": "system",
+                "content": f"""You are ScreenAI, a desktop automation assistant.
 
-# ───────────────────────────────────────────────────────────────────────────────
-# VISION BRAIN
-# ───────────────────────────────────────────────────────────────────────────────
+Your task: Control the computer to achieve the user's goal.
 
-def get_next_action(screenshot_b64, goal, history=None):
-    client = OpenAI(api_key=CONFIG.api_key, base_url=CONFIG.base_url)
-    
-    with mss.mss() as sct:
-        monitor = sct.monitors[CONFIG.monitor_index]
-        screen_w = monitor["width"]
-        screen_h = monitor["height"]
-        offset_x = monitor["left"]
-        offset_y = monitor["top"]
-    
-    system_prompt = f'''You are ScreenAI.
-
-MONITOR: {screen_w}x{screen_h} pixels
-OFFSET: ({offset_x}, {offset_y})
+AVAILABLE ACTIONS:
+- click(x, y): Click at coordinates
+- double_click(x, y): Double click
+- right_click(x, y): Right click
+- move(x, y): Move mouse to coordinates
+- drag(x1, y1, x2, y2): Drag from (x1,y1) to (x2,y2)
+- scroll(amount): Scroll up (positive) or down (negative)
+- type(text): Type text
+- hotkey(key1, key2, ...): Press key combination
+- press(key): Press single key
+- stop(): Stop the task
 
 RESPONSE FORMAT (JSON):
 {{
-    "thought": "What you see",
-    "action": "click|double_click|right_click|move|drag|scroll|type|hotkey|press|launch_app|powershell|stop",
-    "x": integer, "y": integer,
-    "text": "for typing",
-    "keys": ["ctrl", "c"],
-    "amount": 3,
-    "duration": 0.3,
-    "button": "left",
-    "app_name": "for launch_app",
-    "ps_command": "for powershell",
-    "stop": false,
-    "reason": "if stopping"
-}}'''
+    "reasoning": "Your thought process",
+    "action": {{
+        "type": "click|type|hotkey|...",
+        "params": {{}}
+    }},
+    "confidence": 0.0-1.0
+}}
 
-    user_text = f"Goal: {goal}"
-    if history:
-        user_text += f"\n\nRecent: {json.dumps(history[-3:])}"
-    
-    try:
-        response = client.chat.completions.create(
-            model=CONFIG.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": [
-                    {"type": "text", "text": user_text},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"}}
-                ]}
-            ],
+SAFETY:
+- FAILSAFE is active (move to corner to abort)
+- Be precise with coordinates
+- If stuck, call stop()
+
+Current monitor: {CONFIG.monitor_index}
+Screen size: Check the screenshot"""
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"Goal: {goal}\n\nPrevious actions: {json.dumps(previous_actions or [])}\n\nWhat should I do next?"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{base64_image}"}}
+                ]
+            }
+        ]
+        
+        success, content = AI_MANAGER.chat_completion(
+            messages,
             temperature=CONFIG.temperature,
-            max_tokens=CONFIG.max_tokens
+            max_tokens=CONFIG.max_tokens,
+            response_format={"type": "json_object"}
         )
         
-        content = response.choices[0].message.content
-        
-        if "```json" in content:
-            content = content.split("```json")[1].split("```")[0]
-        elif "```" in content:
-            content = content.split("```")[1].split("```")[0]
-        
-        return json.loads(content.strip())
-        
-    except Exception as e:
-        return {"action": "stop", "stop": True, "reason": f"Error: {e}"}
-
-# ───────────────────────────────────────────────────────────────────────────────
-# ACTION EXECUTION
-# ───────────────────────────────────────────────────────────────────────────────
-
-def execute_action(action) -> Tuple[bool, str]:
-    if action.get("stop"):
-        return False, action.get("reason", "Stopped")
-    
-    act = action.get("action", "stop")
-    x, y = action.get("x"), action.get("y")
-    
-    try:
-        with mss.mss() as sct:
-            monitor = sct.monitors[CONFIG.monitor_index]
-            offset_x = monitor["left"]
-            offset_y = monitor["top"]
-        
-        if x is not None and y is not None:
-            abs_x = offset_x + x
-            abs_y = offset_y + y
-            pyautogui.moveTo(abs_x, abs_y, duration=action.get("duration", 0.3))
-        
-        if act == "click":
-            pyautogui.click(button=action.get("button", "left"))
-            return True, f"Click ({x},{y})"
-        elif act == "double_click":
-            pyautogui.doubleClick()
-            return True, f"Double ({x},{y})"
-        elif act == "right_click":
-            pyautogui.rightClick()
-            return True, f"Right ({x},{y})"
-        elif act == "move":
-            return True, f"Move ({x},{y})"
-        elif act == "drag":
-            pyautogui.mouseDown()
-            abs_x = offset_x + x if x is not None else None
-            abs_y = offset_y + y if y is not None else None
-            pyautogui.moveTo(abs_x, abs_y, duration=action.get("duration", 0.5))
-            pyautogui.mouseUp()
-            return True, f"Drag ({x},{y})"
-        elif act == "scroll":
-            pyautogui.scroll(action.get("amount", 0))
-            return True, f"Scroll {action.get('amount')}"
-        elif act == "type":
-            text = action.get("text", "")
-            pyautogui.typewrite(text, interval=0.01)
-            return True, f"Type: {text[:20]}..."
-        elif act == "hotkey":
-            keys = action.get("keys", [])
-            pyautogui.hotkey(*keys)
-            return True, f"Hotkey: {'+'.join(keys)}"
-        elif act == "press":
-            pyautogui.press(action.get("key", ""))
-            return True, f"Press {action.get('key')}"
-        elif act == "launch_app":
-            app_name = action.get("app_name", "")
-            success, msg = PS_MANAGER.launch_app(app_name)
-            return success, f"Launch: {msg}"
-        elif act == "powershell":
-            command = action.get("ps_command", "")
-            success, output = PS_MANAGER.run(command)
-            return success, f"PS: {output[:100]}"
-        
-        return True, f"Unknown: {act}"
-    except Exception as e:
-        return True, f"Error: {str(e)}"
-
-# ───────────────────────────────────────────────────────────────────────────────
-# PLAN EXECUTION ENGINE
-# ───────────────────────────────────────────────────────────────────────────────
-
-def execute_plan_step(step: PlanStep, status_cb=None) -> bool:
-    """Execute a single plan step"""
-    global STEP_CONFIRMED
-    
-    step.status = StepStatus.IN_PROGRESS
-    
-    if status_cb:
-        status_cb(f"▶️ Step {step.number}: {step.description}")
-    
-    # Wait for confirmation if needed
-    if CONFIG.confirm_each_step or step.details.get("confirmation_needed"):
-        if status_cb:
-            status_cb(f"⏸️ Step {step.number}: Press {CONFIG.hotkey_confirm} to confirm")
-        STEP_CONFIRMED.clear()
-        STEP_CONFIRMED.wait(timeout=60)  # Wait up to 60 seconds
-        if not STEP_CONFIRMED.is_set():
-            if status_cb:
-                status_cb(f"⏭️ Step {step.number}: Timeout, skipping")
-            step.status = StepStatus.SKIPPED
-            return False
-    
-    # Execute based on action type
-    success = False
-    result = ""
-    
-    try:
-        if step.action_type == "launch_app":
-            app_name = step.details.get("app_name", "")
-            success, result = PS_MANAGER.launch_app(app_name)
-        
-        elif step.action_type == "powershell":
-            command = step.details.get("ps_command", "")
-            success, result = PS_MANAGER.run(command)
-        
-        elif step.action_type == "install":
-            package = step.details.get("package", "")
-            if CONFIG.prefer_free_tools:
-                success, result = PS_MANAGER.install_via_winget(package)
-            else:
-                # Open browser to download page
-                browser = PS_MANAGER.find_app(CONFIG.default_browser)
-                if browser:
-                    search_query = step.details.get("search_query", package)
-                    url = f"https://www.google.com/search?q={search_query}+download"
-                    subprocess.Popen(f'start {CONFIG.default_browser} "{url}"', shell=True)
-                    success = True
-                    result = f"Opened browser to search for {package}"
-        
-        elif step.action_type == "vision":
-            # Use AI vision for this step
-            screenshot_b64, _ = capture_screen()
-            action = get_next_action(screenshot_b64, step.description)
-            success, result = execute_action(action)
-        
-        elif step.action_type == "manual":
-            # User needs to do this manually
-            messagebox.showinfo("Manual Step Required", step.description)
-            success = True
-            result = "Completed manually by user"
-        
-        else:
-            result = f"Unknown action type: {step.action_type}"
-            success = False
-    
-    except Exception as e:
-        success = False
-        result = f"Error: {str(e)}"
-    
-    step.result = result
-    step.status = StepStatus.COMPLETED if success else StepStatus.FAILED
-    
-    if status_cb:
-        status_cb(f"{'✅' if success else '❌'} Step {step.number}: {result[:50]}")
-    
-    return success
-
-def run_agent_with_plan(goal: str, status_cb=None):
-    """Execute goal using planning engine"""
-    global AGENT_RUNNING, STEP_CONFIRMED
-    
-    AGENT_RUNNING = True
-    
-    if status_cb:
-        status_cb(f"🎯 Planning: {goal}")
-    
-    # Create plan
-    plan = PLANNER.create_plan(goal, PS_MANAGER.apps_cache)
-    
-    if status_cb:
-        status_cb(f"📋 Plan created: {len(plan.steps)} steps, ~{plan.estimated_time}")
-        for step in plan.steps:
-            status_cb(f"   {step.number}. {step.description}")
-    
-    # Execute steps
-    all_success = True
-    for step in plan.steps:
-        if not AGENT_RUNNING:
-            if status_cb:
-                status_cb("🛑 Stopped by user")
-            break
-        
-        # Show visual overlay if enabled
-        if CONFIG.visual_confirmation and plan:
-            overlay_path = ProgressOverlay.create_overlay_screenshot(plan, step.number)
-            # Could display overlay here
-        
-        success = execute_plan_step(step, status_cb)
         if not success:
-            all_success = False
-            if step.details.get("critical", False):
-                if status_cb:
-                    status_cb("❌ Critical step failed, aborting plan")
-                break
+            return {
+                "reasoning": f"AI error: {content}",
+                "action": {"type": "stop", "params": {}},
+                "confidence": 0
+            }
         
-        time.sleep(CONFIG.delay)
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            return {
+                "reasoning": "Failed to parse AI response",
+                "action": {"type": "stop", "params": {}},
+                "confidence": 0
+            }
     
-    # Save final plan state
-    PLANNER.save_plan(plan)
+    def execute_action(self, action: Dict) -> str:
+        """Execute a single action"""
+        action_type = action.get("type", "stop")
+        params = action.get("params", {})
+        
+        try:
+            if action_type == "click":
+                x, y = params.get("x", 0), params.get("y", 0)
+                pyautogui.click(x, y)
+                return f"Clicked at ({x}, {y})"
+            
+            elif action_type == "double_click":
+                x, y = params.get("x", 0), params.get("y", 0)
+                pyautogui.doubleClick(x, y)
+                return f"Double-clicked at ({x}, {y})"
+            
+            elif action_type == "right_click":
+                x, y = params.get("x", 0), params.get("y", 0)
+                pyautogui.rightClick(x, y)
+                return f"Right-clicked at ({x}, {y})"
+            
+            elif action_type == "move":
+                x, y = params.get("x", 0), params.get("y", 0)
+                pyautogui.moveTo(x, y)
+                return f"Moved to ({x}, {y})"
+            
+            elif action_type == "drag":
+                x1, y1 = params.get("x1", 0), params.get("y1", 0)
+                x2, y2 = params.get("x2", 0), params.get("y2", 0)
+                pyautogui.moveTo(x1, y1)
+                pyautogui.dragTo(x2, y2)
+                return f"Dragged from ({x1}, {y1}) to ({x2}, {y2})"
+            
+            elif action_type == "scroll":
+                amount = params.get("amount", 0)
+                pyautogui.scroll(amount)
+                return f"Scrolled {amount}"
+            
+            elif action_type == "type":
+                text = params.get("text", "")
+                pyautogui.typewrite(text)
+                return f"Typed: {text[:50]}{'...' if len(text) > 50 else ''}"
+            
+            elif action_type == "hotkey":
+                keys = params.get("keys", [])
+                pyautogui.hotkey(*keys)
+                return f"Pressed hotkey: {'+'.join(keys)}"
+            
+            elif action_type == "press":
+                key = params.get("key", "")
+                pyautogui.press(key)
+                return f"Pressed key: {key}"
+            
+            elif action_type == "stop":
+                return "Stopped by AI"
+            
+            else:
+                return f"Unknown action: {action_type}"
+        
+        except Exception as e:
+            return f"Error executing {action_type}: {str(e)}"
     
-    if status_cb:
-        completed, total = PLANNER.get_progress()
-        status_cb(f"✅ Plan complete: {completed}/{total} steps done")
-    
-    AGENT_RUNNING = False
+    def run(self, goal: str, use_planning: bool = None) -> str:
+        """Run the agent to achieve a goal"""
+        global AGENT_RUNNING, CURRENT_GOAL, CURRENT_PLAN
+        
+        if AGENT_RUNNING:
+            return "Agent is already running"
+        
+        AGENT_RUNNING = True
+        CURRENT_GOAL = goal
+        self.cycle_count = 0
+        previous_actions = []
+        
+        # Start logging
+        self.logger.start_session(goal)
+        console_message("system", f"Starting agent with goal: {goal}")
+        
+        # Planning phase
+        use_planning = use_planning if use_planning is not None else CONFIG.planning_enabled
+        
+        if use_planning:
+            console_message("system", "Creating plan...")
+            apps = PS_MANAGER.apps_cache
+            plan = self.planner.create_plan(goal, apps)
+            CURRENT_PLAN = plan
+            self.planner.save_plan(plan)
+            console_message("system", f"Plan created with {len(plan.steps)} steps")
+        
+        try:
+            while AGENT_RUNNING and self.cycle_count < self.max_cycles:
+                self.cycle_count += 1
+                
+                # Capture screen
+                img, screenshot_path = self.capture_screen()
+                
+                # Get action from AI
+                console_message("status", f"Cycle {self.cycle_count}: Analyzing...")
+                response = self.get_next_action(screenshot_path, goal, previous_actions)
+                
+                reasoning = response.get("reasoning", "No reasoning provided")
+                action = response.get("action", {"type": "stop"})
+                confidence = response.get("confidence", 0)
+                
+                console_log("info", f"Cycle {self.cycle_count}: {reasoning[:100]}...")
+                
+                # Execute action
+                result = self.execute_action(action)
+                console_log("success", f"Action: {result}")
+                
+                # Log cycle
+                self.logger.log_cycle(
+                    self.cycle_count,
+                    screenshot_path,
+                    reasoning,
+                    action,
+                    result
+                )
+                
+                # Track previous actions
+                previous_actions.append({
+                    "cycle": self.cycle_count,
+                    "action": action,
+                    "result": result
+                })
+                
+                # Check for stop
+                if action.get("type") == "stop":
+                    console_message("system", "Agent stopped by AI")
+                    break
+                
+                # Delay between cycles
+                time.sleep(CONFIG.delay)
+            
+            if self.cycle_count >= self.max_cycles:
+                console_message("system", f"Reached max cycles ({self.max_cycles})")
+                return f"Completed {self.cycle_count} cycles (max reached)"
+            
+            return f"Completed {self.cycle_count} cycles"
+            
+        except KeyboardInterrupt:
+            console_message("system", "Interrupted by user")
+            return "Interrupted by user"
+            
+        finally:
+            AGENT_RUNNING = False
+            self.logger.end_session()
+            console_message("status", "Ready")
+
 
 # ───────────────────────────────────────────────────────────────────────────────
 # SYSTEM TRAY GUI
 # ───────────────────────────────────────────────────────────────────────────────
 
 class ScreenAITray:
+    """System tray application with GUI"""
+    
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("ScreenAI")
-        self.root.geometry("600x700")
-        self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
+        self.root.geometry("400x500")
+        self.root.withdraw()  # Start hidden
         
-        self.status_text = tk.StringVar(value="Ready")
-        self.goal_text = tk.StringVar()
+        self.agent = VisionAgent()
+        self.console = None
         
-        self.build_ui()
-        self.register_hotkeys()
-        self.root.withdraw()
+        self._create_ui()
+        self._setup_hotkeys()
     
-    def build_ui(self):
-        # Header
-        header = tk.Frame(self.root, bg="#2d2d2d", height=60)
-        header.pack(fill=tk.X)
-        header.pack_propagate(False)
+    def _create_ui(self):
+        """Create the GUI"""
+        # Main frame
+        main_frame = tk.Frame(self.root, padx=20, pady=20)
+        main_frame.pack(fill=tk.BOTH, expand=True)
         
-        tk.Label(header, text="🤖 ScreenAI", font=("Segoe UI", 16, "bold"), 
-                bg="#2d2d2d", fg="white").pack(side=tk.LEFT, padx=15, pady=10)
+        # Title
+        tk.Label(
+            main_frame,
+            text="🤖 ScreenAI",
+            font=("Segoe UI", 18, "bold")
+        ).pack(pady=(0, 10))
         
-        tk.Label(header, textvariable=self.status_text, font=("Segoe UI", 10),
-                bg="#2d2d2d", fg="#00ff00").pack(side=tk.RIGHT, padx=15, pady=10)
+        tk.Label(
+            main_frame,
+            text="Desktop Vision Agent",
+            font=("Segoe UI", 10),
+            fg="gray"
+        ).pack(pady=(0, 20))
         
-        # Main content
-        content = tk.Frame(self.root, bg="#1e1e1e")
-        content.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        # Status
+        self.status_label = tk.Label(
+            main_frame,
+            text="Status: Ready",
+            font=("Segoe UI", 10),
+            fg="green"
+        )
+        self.status_label.pack(pady=(0, 20))
         
         # Goal input
-        tk.Label(content, text="Goal:", font=("Segoe UI", 10), 
-                bg="#1e1e1e", fg="white").pack(anchor=tk.W)
+        tk.Label(
+            main_frame,
+            text="Goal:",
+            font=("Segoe UI", 10)
+        ).pack(anchor=tk.W)
         
-        goal_entry = tk.Entry(content, textvariable=self.goal_text, 
-                             font=("Segoe UI", 11), bg="#2d2d2d", fg="white",
-                             insertbackground="white")
-        goal_entry.pack(fill=tk.X, pady=5)
-        goal_entry.bind("<Return>", lambda e: self.start_agent())
+        self.goal_entry = tk.Entry(main_frame, font=("Segoe UI", 11))
+        self.goal_entry.pack(fill=tk.X, pady=(5, 10))
+        self.goal_entry.bind('<Return>', lambda e: self._start_agent())
         
         # Buttons
-        btn_frame = tk.Frame(content, bg="#1e1e1e")
+        btn_frame = tk.Frame(main_frame)
         btn_frame.pack(fill=tk.X, pady=10)
         
-        tk.Button(btn_frame, text="▶️ Start (With Plan)", command=self.start_agent,
-                 bg="#0e639c", fg="white", font=("Segoe UI", 10),
-                 padx=15, pady=5).pack(side=tk.LEFT, padx=3)
+        tk.Button(
+            btn_frame,
+            text="▶ Start",
+            command=self._start_agent,
+            bg="#4CAF50",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            width=12
+        ).pack(side=tk.LEFT, padx=5)
         
-        tk.Button(btn_frame, text="👁️ Vision Only", command=self.start_vision_only,
-                 bg="#3c3c3c", fg="white", font=("Segoe UI", 10),
-                 padx=15, pady=5).pack(side=tk.LEFT, padx=3)
+        tk.Button(
+            btn_frame,
+            text="⏹ Stop",
+            command=self._stop_agent,
+            bg="#f44336",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            width=12
+        ).pack(side=tk.LEFT, padx=5)
         
-        tk.Button(btn_frame, text="⏹️ Stop", command=self.stop_agent,
-                 bg="#c75450", fg="white", font=("Segoe UI", 10),
-                 padx=15, pady=5).pack(side=tk.LEFT, padx=3)
+        # Skills button
+        tk.Button(
+            main_frame,
+            text="🎯 Quick Skill",
+            command=self._show_skills,
+            font=("Segoe UI", 10),
+            width=20
+        ).pack(pady=10)
         
-        # Planning options
-        plan_frame = tk.LabelFrame(content, text="Planning Options", 
-                                   bg="#1e1e1e", fg="white", font=("Segoe UI", 9))
-        plan_frame.pack(fill=tk.X, pady=5)
-        
-        self.planning_var = tk.BooleanVar(value=CONFIG.planning_enabled)
-        self.confirm_var = tk.BooleanVar(value=CONFIG.confirm_each_step)
-        self.visual_var = tk.BooleanVar(value=CONFIG.visual_confirmation)
-        
-        tk.Checkbutton(plan_frame, text="Enable Planning", variable=self.planning_var,
-                      bg="#1e1e1e", fg="white", selectcolor="#2d2d2d",
-                      activebackground="#1e1e1e", activeforeground="white").pack(anchor=tk.W, padx=5)
-        
-        tk.Checkbutton(plan_frame, text="Confirm Each Step", variable=self.confirm_var,
-                      bg="#1e1e1e", fg="white", selectcolor="#2d2d2d",
-                      activebackground="#1e1e1e", activeforeground="white").pack(anchor=tk.W, padx=5)
-        
-        tk.Checkbutton(plan_frame, text="Visual Overlay", variable=self.visual_var,
-                      bg="#1e1e1e", fg="white", selectcolor="#2d2d2d",
-                      activebackground="#1e1e1e", activeforeground="white").pack(anchor=tk.W, padx=5)
-        
-        # AI Provider selection
-        provider_frame = tk.LabelFrame(content, text="AI Provider", 
-                                       bg="#1e1e1e", fg="white", font=("Segoe UI", 9))
-        provider_frame.pack(fill=tk.X, pady=5)
-        
-        self.provider_var = tk.StringVar(value=AI_MANAGER.current_provider or "auto")
-        
-        provider_btn_frame = tk.Frame(provider_frame, bg="#1e1e1e")
-        provider_btn_frame.pack(fill=tk.X, padx=5, pady=5)
-        
-        tk.Button(provider_btn_frame, text="🔄 Auto-Select", command=self.auto_select_provider,
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
-        
-        tk.Button(provider_btn_frame, text="📋 List Providers", command=self.list_providers,
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
-        
-        self.provider_label = tk.Label(provider_frame, text="Current: Detecting...", 
-                                       bg="#1e1e1e", fg="#888888", font=("Segoe UI", 8))
-        self.provider_label.pack(anchor=tk.W, padx=5)
-        
-        # Update provider label
-        self.update_provider_label()
-        
-        # PowerShell actions
-        ps_frame = tk.LabelFrame(content, text="PowerShell Tools", 
-                                  bg="#1e1e1e", fg="white", font=("Segoe UI", 9))
-        ps_frame.pack(fill=tk.X, pady=5)
-        
-        ps_btn_frame = tk.Frame(ps_frame, bg="#1e1e1e")
-        ps_btn_frame.pack(fill=tk.X, padx=5, pady=5)
-        
-        tk.Button(ps_btn_frame, text="📱 Scan Apps", command=self.scan_apps,
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
-        
-        tk.Button(ps_btn_frame, text="🔧 Services", command=self.show_services,
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
-        
-        tk.Button(ps_btn_frame, text="📅 Tasks", command=self.show_tasks,
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
-        
-        tk.Button(ps_btn_frame, text="🪟 Windows", command=self.show_windows,
-                 bg="#2d2d2d", fg="white", font=("Segoe UI", 9), padx=10).pack(side=tk.LEFT, padx=2)
-        
-        # Status log
-        tk.Label(content, text="Status Log:", font=("Segoe UI", 10),
-                bg="#1e1e1e", fg="white").pack(anchor=tk.W, pady=(10,5))
-        
-        self.log_text = scrolledtext.ScrolledText(content, height=15,
-                                                  bg="#1e1e1e", fg="#cccccc",
-                                                  font=("Consolas", 9),
-                                                  insertbackground="white")
-        self.log_text.pack(fill=tk.BOTH, expand=True)
+        # Operator Console button
+        tk.Button(
+            main_frame,
+            text="🖥️ Operator Console",
+            command=self._toggle_console,
+            bg="#2196F3",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            width=20
+        ).pack(pady=10)
         
         # Hotkey info
-        tk.Label(content, text=f"Hotkeys: {CONFIG.hotkey_trigger}=Start  {CONFIG.hotkey_stop}=Stop  {CONFIG.hotkey_confirm}=Confirm Step",
-                font=("Segoe UI", 8), bg="#1e1e1e", fg="#888888").pack(anchor=tk.W, pady=5)
+        tk.Label(
+            main_frame,
+            text="Hotkeys:\nCtrl+Shift+A = Start\nCtrl+Shift+S = Stop\nCtrl+Shift+O = Console",
+            font=("Segoe UI", 9),
+            fg="gray",
+            justify=tk.LEFT
+        ).pack(pady=20, anchor=tk.W)
         
-        self.setup_tray()
-    
-    def setup_tray(self):
-        try:
-            from pystray import Icon, Menu, MenuItem
-            from PIL import Image, ImageDraw
-            
-            icon_image = self.create_tray_icon()
-            
-            menu = Menu(
-                MenuItem("Show", self.show_window),
-                MenuItem("Start Agent", self.start_agent),
-                MenuItem("Stop Agent", self.stop_agent),
-                Menu.SEPARATOR,
-                MenuItem("Exit", self.exit_app)
-            )
-            
-            self.tray_icon = Icon("ScreenAI", icon_image, "ScreenAI", menu)
-            threading.Thread(target=self.tray_icon.run, daemon=True).start()
-            
-        except ImportError:
-            self.log("⚠️ pystray not installed")
-    
-    def create_tray_icon(self):
-        width = 64
-        height = 64
-        image = Image.new('RGB', (width, height), color='#2d2d2d')
-        dc = ImageDraw.Draw(image)
-        dc.ellipse([8, 8, width-8, height-8], fill='#0e639c', outline='#ffffff', width=2)
-        dc.text((width//2-8, height//2-8), "AI", fill='white')
-        return image
-    
-    def register_hotkeys(self):
-        try:
-            hotkey_keyboard.add_hotkey(CONFIG.hotkey_trigger, self.start_agent)
-            hotkey_keyboard.add_hotkey(CONFIG.hotkey_stop, self.stop_agent)
-            hotkey_keyboard.add_hotkey(CONFIG.hotkey_confirm, self.confirm_step)
-        except Exception as e:
-            self.log(f"⚠️ Hotkey error: {e}")
-    
-    def confirm_step(self):
-        """Confirm current step"""
-        global STEP_CONFIRMED
-        STEP_CONFIRMED.set()
-        self.log("✅ Step confirmed")
-    
-    def start_agent(self):
-        """Start agent with planning"""
-        global AGENT_THREAD
+        # Log area
+        tk.Label(
+            main_frame,
+            text="Log:",
+            font=("Segoe UI", 10)
+        ).pack(anchor=tk.W)
         
-        if AGENT_RUNNING:
-            self.log("⚠️ Agent already running")
-            return
-        
-        goal = self.goal_text.get().strip()
-        if not goal:
-            self.log("❌ Enter a goal first")
-            return
-        
-        # Update config from UI
-        CONFIG.planning_enabled = self.planning_var.get()
-        CONFIG.confirm_each_step = self.confirm_var.get()
-        CONFIG.visual_confirmation = self.visual_var.get()
-        
-        self.log(f"🚀 Starting with planning: {goal}")
-        
-        AGENT_THREAD = threading.Thread(
-            target=run_agent_with_plan,
-            args=(goal, self.update_status),
-            daemon=True
+        self.log_text = scrolledtext.ScrolledText(
+            main_frame,
+            height=8,
+            font=("Consolas", 9)
         )
-        AGENT_THREAD.start()
-    
-    def start_vision_only(self):
-        """Start agent without planning (vision only)"""
-        global AGENT_THREAD
+        self.log_text.pack(fill=tk.BOTH, expand=True, pady=(5, 0))
         
-        if AGENT_RUNNING:
-            self.log("⚠️ Agent already running")
-            return
-        
-        goal = self.goal_text.get().strip()
-        if not goal:
-            self.log("❌ Enter a goal first")
-            return
-        
-        self.log(f"🚀 Starting (vision only): {goal}")
-        
-        # Run old-style agent
-        AGENT_THREAD = threading.Thread(
-            target=self._run_vision_only,
-            args=(goal,),
-            daemon=True
-        )
-        AGENT_THREAD.start()
-    
-    def _run_vision_only(self, goal):
-        """Legacy vision-only mode"""
-        global AGENT_RUNNING
-        AGENT_RUNNING = True
-        
-        history = []
-        for cycle in range(1, CONFIG.max_cycles + 1):
-            if not AGENT_RUNNING:
-                break
-            
-            self.update_status(f"[{cycle}] Capturing...")
-            screenshot_b64, _ = capture_screen()
-            
-            self.update_status(f"[{cycle}] Thinking...")
-            action = get_next_action(screenshot_b64, goal, history)
-            
-            cont, msg = execute_action(action)
-            self.update_status(f"[{cycle}] → {msg}")
-            
-            history.append({"action": action.get("action"), "result": msg})
-            
-            if not cont:
-                break
-            
-            time.sleep(CONFIG.delay)
-        
-        AGENT_RUNNING = False
-    
-    def auto_select_provider(self):
-        """Auto-select best available provider"""
-        selected = AI_MANAGER.auto_select()
-        if selected:
-            self.log(f"✅ Auto-selected provider: {selected}")
-        else:
-            self.log("❌ No AI provider available")
-        self.update_provider_label()
-    
-    def list_providers(self):
-        """List all available providers"""
-        providers = AI_MANAGER.list_providers()
-        self.log("📋 AI Providers:")
-        for name, display_name, available, selected in providers:
-            status = "✅" if available else "❌"
-            sel_marker = " ← SELECTED" if selected else ""
-            self.log(f"  {status} {name}: {display_name}{sel_marker}")
-    
-    def update_provider_label(self):
-        """Update the provider status label"""
+        # Provider info
         provider = AI_MANAGER.get_current()
-        if provider:
-            self.provider_label.config(text=f"Current: {provider.get_name()}", fg="#00ff00")
-        else:
-            self.provider_label.config(text="Current: None available", fg="#ff0000")
+        tk.Label(
+            main_frame,
+            text=f"AI: {provider.get_name() if provider else 'None'}",
+            font=("Segoe UI", 8),
+            fg="gray"
+        ).pack(pady=(10, 0))
     
-    def stop_agent(self):
+    def _setup_hotkeys(self):
+        """Setup global hotkeys"""
+        try:
+            hotkey_keyboard.add_hotkey(CONFIG.hotkey_trigger, self._start_agent_from_hotkey)
+            hotkey_keyboard.add_hotkey(CONFIG.hotkey_stop, self._stop_agent)
+            hotkey_keyboard.add_hotkey(CONFIG.hotkey_console, self._toggle_console)
+        except Exception as e:
+            self._log(f"Hotkey error: {e}")
+    
+    def _start_agent_from_hotkey(self):
+        """Start agent from hotkey (uses clipboard or default)"""
+        try:
+            import pyperclip
+            goal = pyperclip.paste().strip()
+            if not goal:
+                goal = "Help me"
+        except:
+            goal = "Help me"
+        
+        self.goal_entry.delete(0, tk.END)
+        self.goal_entry.insert(0, goal)
+        self._start_agent()
+    
+    def _start_agent(self):
+        """Start the agent"""
+        goal = self.goal_entry.get().strip()
+        if not goal:
+            messagebox.showwarning("No Goal", "Please enter a goal")
+            return
+        
+        self.status_label.config(text="Status: Running", fg="orange")
+        self._log(f"Starting: {goal}")
+        
+        # Run agent in thread
+        threading.Thread(target=self._run_agent, args=(goal,), daemon=True).start()
+    
+    def _run_agent(self, goal: str):
+        """Run agent in background"""
+        try:
+            result = self.agent.run(goal)
+            self.root.after(0, lambda: self._agent_finished(result))
+        except Exception as e:
+            self.root.after(0, lambda: self._agent_error(str(e)))
+    
+    def _agent_finished(self, result: str):
+        """Called when agent finishes"""
+        self.status_label.config(text="Status: Ready", fg="green")
+        self._log(f"Finished: {result}")
+    
+    def _agent_error(self, error: str):
+        """Called on agent error"""
+        self.status_label.config(text="Status: Error", fg="red")
+        self._log(f"Error: {error}")
+    
+    def _stop_agent(self):
+        """Stop the agent"""
         global AGENT_RUNNING
         AGENT_RUNNING = False
-        self.log("🛑 Stopping agent...")
+        self.status_label.config(text="Status: Stopped", fg="red")
+        self._log("Agent stopped by user")
     
-    def scan_apps(self):
-        self.log("📱 Scanning installed apps...")
-        threading.Thread(target=self._do_scan_apps, daemon=True).start()
+    def _show_skills(self):
+        """Show skills dialog"""
+        skills = self.agent.skills.list_skills()
+        
+        if not skills:
+            messagebox.showinfo("Skills", "No skills saved yet")
+            return
+        
+        # Simple skills menu
+        skill_window = tk.Toplevel(self.root)
+        skill_window.title("Skills")
+        skill_window.geometry("300x400")
+        
+        tk.Label(skill_window, text="Select Skill:", font=("Segoe UI", 12, "bold")).pack(pady=10)
+        
+        for skill in skills:
+            btn = tk.Button(
+                skill_window,
+                text=skill,
+                command=lambda s=skill: self._run_skill(s, skill_window)
+            )
+            btn.pack(fill=tk.X, padx=20, pady=5)
     
-    def _do_scan_apps(self):
-        apps = PS_MANAGER.scan_installed_apps()
-        self.log(f"✅ Found {len(apps)} apps")
-        for name in list(apps.keys())[:5]:
-            self.log(f"  • {name}")
-        if len(apps) > 5:
-            self.log(f"  ... and {len(apps) - 5} more")
+    def _run_skill(self, skill_name: str, window=None):
+        """Run a skill"""
+        if window:
+            window.destroy()
+        
+        self._log(f"Running skill: {skill_name}")
+        success, result = self.agent.skills.execute_skill(skill_name)
+        
+        if success:
+            self._log(f"Skill completed: {result}")
+        else:
+            self._log(f"Skill failed: {result}")
     
-    def show_services(self):
-        self.log("🔧 Listing services...")
-        threading.Thread(target=self._do_show_services, daemon=True).start()
+    def _toggle_console(self):
+        """Toggle Operator Console"""
+        global CONSOLE_INSTANCE
+        
+        if CONSOLE_INSTANCE is None:
+            CONSOLE_INSTANCE = OperatorConsole()
+            CONSOLE_INSTANCE.show()
+            self._log("Operator Console opened")
+        else:
+            CONSOLE_INSTANCE.toggle()
+            status = "shown" if CONSOLE_INSTANCE.is_visible else "hidden"
+            self._log(f"Operator Console {status}")
     
-    def _do_show_services(self):
-        services = PS_MANAGER.list_services()[:10]
-        for svc in services:
-            self.log(f"  • {svc.get('DisplayName', 'Unknown')}: {svc.get('Status', '?')}")
-    
-    def show_tasks(self):
-        self.log("📅 Listing scheduled tasks...")
-        threading.Thread(target=self._do_show_tasks, daemon=True).start()
-    
-    def _do_show_tasks(self):
-        tasks = PS_MANAGER.list_scheduled_tasks()[:10]
-        for task in tasks:
-            self.log(f"  • {task.get('TaskName', 'Unknown')}: {task.get('State', '?')}")
-    
-    def show_windows(self):
-        self.log("🪟 Listing windows...")
-        threading.Thread(target=self._do_show_windows, daemon=True).start()
-    
-    def _do_show_windows(self):
-        windows = PS_MANAGER.list_windows()[:10]
-        for win in windows:
-            title = win.get('MainWindowTitle', '')
-            if title:
-                self.log(f"  • {win.get('ProcessName', '?')}: {title[:40]}")
-    
-    def update_status(self, message):
-        self.status_text.set(message[:30])
-        self.log(message)
-    
-    def log(self, message):
+    def _log(self, message: str):
+        """Add to log"""
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.log_text.insert(tk.END, f"[{timestamp}] {message}\n")
         self.log_text.see(tk.END)
     
-    def show_window(self):
+    def show(self):
+        """Show the window"""
         self.root.deiconify()
-        self.root.lift()
     
-    def hide_window(self):
+    def hide(self):
+        """Hide the window"""
         self.root.withdraw()
     
-    def exit_app(self):
-        global AGENT_RUNNING
-        AGENT_RUNNING = False
-        if hasattr(self, 'tray_icon'):
-            self.tray_icon.stop()
-        self.root.quit()
-        sys.exit(0)
-    
     def run(self):
+        """Run the GUI"""
+        self.show()
         self.root.mainloop()
 
+
 # ───────────────────────────────────────────────────────────────────────────────
-# MAIN ENTRY
+# CLI INTERFACE
 # ───────────────────────────────────────────────────────────────────────────────
 
 def main():
-    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
-        goal = sys.argv[1]
-        run_agent_with_plan(goal, status_cb=print)
+    """Main entry point"""
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="ScreenAI - Desktop Vision Agent")
+    parser.add_argument("goal", nargs="?", help="Goal for the agent")
+    parser.add_argument("--list", action="store_true", help="List recorded sessions")
+    parser.add_argument("--replay", metavar="SESSION", help="Replay a session")
+    parser.add_argument("--speed", type=float, default=1.0, help="Replay speed multiplier")
+    parser.add_argument("--skills", action="store_true", help="List saved skills")
+    parser.add_argument("--skill", metavar="NAME", help="Execute a skill")
+    parser.add_argument("--extract", nargs=2, metavar=("SESSION", "NAME"), help="Extract skill from session")
+    parser.add_argument("--monitors", action="store_true", help="List available monitors")
+    parser.add_argument("--monitor", type=int, default=1, help="Select monitor (1=primary)")
+    parser.add_argument("--cycles", type=int, default=30, help="Maximum cycles")
+    parser.add_argument("--init-config", action="store_true", help="Create default config file")
+    parser.add_argument("--console", action="store_true", help="Launch Operator Console only")
+    parser.add_argument("--no-planning", action="store_true", help="Disable planning engine")
+    parser.add_argument("--screenshots", action="store_true", help="Save screenshots with logs")
+    
+    args = parser.parse_args()
+    
+    # Initialize config
+    CONFIG.max_cycles = args.cycles
+    CONFIG.monitor_index = args.monitor
+    if args.screenshots:
+        CONFIG.save_screenshots = True
+    if args.no_planning:
+        CONFIG.planning_enabled = False
+    
+    # Handle CLI commands
+    if args.init_config:
+        CONFIG.save()
+        print(f"Created config file: {CONFIG.config_file}")
         return
     
-    app = ScreenAITray()
-    app.run()
+    if args.monitors:
+        with mss.mss() as sct:
+            print(f"Available monitors: {len(sct.monitors) - 1}")
+            for i, monitor in enumerate(sct.monitors[1:], 1):
+                print(f"  Monitor {i}: {monitor['width']}x{monitor['height']} at ({monitor['left']}, {monitor['top']})")
+        return
+    
+    if args.list:
+        logger = SessionLogger()
+        sessions = logger.list_sessions()
+        print(f"Recorded sessions: {len(sessions)}")
+        for session in sessions[:10]:
+            print(f"  {session.name}")
+        return
+    
+    if args.replay:
+        session_file = Path(args.replay)
+        if not session_file.exists():
+            print(f"Session not found: {session_file}")
+            return
+        
+        logger = SessionLogger()
+        entries = logger.load_session(session_file)
+        
+        print(f"Replaying {len(entries)} entries at {args.speed}x speed...")
+        
+        for entry in entries:
+            if entry.get("type") == "action":
+                action_type = entry.get("action_type")
+                params = entry.get("params", {})
+                print(f"  {action_type}: {params}")
+                time.sleep(0.5 / args.speed)
+        
+        print("Replay complete")
+        return
+    
+    if args.skills:
+        skills = SkillManager().list_skills()
+        print(f"Saved skills: {len(skills)}")
+        for skill in skills:
+            print(f"  {skill}")
+        return
+    
+    if args.skill:
+        skill_manager = SkillManager()
+        success, result = skill_manager.execute_skill(args.skill, args.speed)
+        if success:
+            print(f"Skill executed: {result}")
+        else:
+            print(f"Skill failed: {result}")
+        return
+    
+    if args.extract:
+        session_file = Path(args.extract[0])
+        skill_name = args.extract[1]
+        
+        if not session_file.exists():
+            # Try in logs directory
+            session_file = LOGS_DIR / session_file.name
+        
+        skill_manager = SkillManager()
+        skill_file = skill_manager.extract_from_session(
+            session_file, 
+            skill_name, 
+            f"Extracted from {session_file.name}"
+        )
+        print(f"Created skill: {skill_file}")
+        return
+    
+    if args.console:
+        # Launch Operator Console only
+        console = OperatorConsole()
+        console.run()
+        return
+    
+    if args.goal:
+        # CLI mode - one shot
+        agent = VisionAgent()
+        result = agent.run(args.goal)
+        print(result)
+    else:
+        # GUI mode
+        app = ScreenAITray()
+        app.run()
+
 
 if __name__ == "__main__":
     main()

@@ -38,6 +38,17 @@
   "hotkey_stop": "ctrl+shift+s",
   "hotkey_skill": "ctrl+shift+d",
   "hotkey_confirm": "ctrl+shift+c",
+  "hotkey_console": "ctrl+shift+o",
+  
+  "console_enabled": true,
+  "console_monitor": 2,
+  "console_opacity": 0.9,
+  "console_width": 1200,
+  "console_height": 800,
+  "console_always_on_top": true,
+  "console_click_through": false,
+  "console_chat_width": 500,
+  "console_theme": "dark",
   
   "default_browser": "chrome",
   "default_email": "",
